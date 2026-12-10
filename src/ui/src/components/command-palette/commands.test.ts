@@ -15,7 +15,6 @@ vi.stubGlobal("navigator", { platform: "MacIntel", userAgentData: undefined });
 afterAll(() => { vi.unstubAllGlobals(); });
 
 const { buildCommands, buildModelCommands, buildEffortCommands, buildFileCommands, groupCommandsByCategory, CATEGORY_ORDER, CATEGORY_LABELS } = await import("./commands");
-const { Search: stubIcon } = await import("lucide-react");
 type Command = ReturnType<typeof buildCommands>[number];
 
 /** Minimal CommandContext stub — only the fields buildCommands needs. */
@@ -65,6 +64,21 @@ function makeContext(overrides: Partial<CommandContext> = {}): CommandContext {
     ...overrides,
   };
 }
+
+describe("buildCommands — new factory", () => {
+  it("opens the create-factory modal for the current project, or without one", () => {
+    const withRepo = makeContext({ currentRepoId: "repo-1" });
+    buildCommands(withRepo).find((c) => c.id === "new-factory")!.execute();
+    expect(withRepo.openModal).toHaveBeenCalledWith("createFactory", { repoId: "repo-1" });
+    expect(withRepo.close).toHaveBeenCalled();
+
+    const withoutRepo = makeContext();
+    const cmd = buildCommands(withoutRepo).find((c) => c.id === "new-factory")!;
+    expect(cmd.category).toBe("workspace");
+    cmd.execute();
+    expect(withoutRepo.openModal).toHaveBeenCalledWith("createFactory", {});
+  });
+});
 
 describe("buildCommands — zoom commands", () => {
   const ctx = makeContext();
@@ -201,26 +215,26 @@ describe("buildModelCommands — extraUsage icon and description", () => {
   // Sonnet 4.6 1M is currently flagged as extra usage; on Max/Team/Enterprise
   // plans Opus 1M is included with the subscription, so it intentionally does
   // not surface the extra-usage indicator.
-  it("extra-usage models get BadgeDollarSign icon and description", () => {
+  it("extra-usage models get cost icon and description", () => {
     const sonnet1m = cmds.find((c) => c.id === "model:claude-sonnet-4-6[1m]")!;
     expect(sonnet1m.description).toBe("Extra usage: 1M context billed at API rates");
-    expect(sonnet1m.icon.displayName ?? sonnet1m.icon.name).toContain("BadgeDollarSign");
+    expect(sonnet1m.icon).toBe("cost");
   });
 
-  it("non-extra-usage models get Sparkles icon and no description", () => {
+  it("non-extra-usage models get generate icon and no description", () => {
     const opus47 = cmds.find((c) => c.id === "model:claude-opus-4-7")!;
     expect(opus47.description).toBeUndefined();
-    expect(opus47.icon.displayName ?? opus47.icon.name).toContain("Sparkles");
+    expect(opus47.icon).toBe("generate");
   });
 
   it("Opus 1M variants are not flagged as extra usage", () => {
     const opus1m = cmds.find((c) => c.id === "model:opus")!;
     expect(opus1m.description).toBeUndefined();
-    expect(opus1m.icon.displayName ?? opus1m.icon.name).toContain("Sparkles");
+    expect(opus1m.icon).toBe("generate");
 
     const opus46_1m = cmds.find((c) => c.id === "model:claude-opus-4-6[1m]")!;
     expect(opus46_1m.description).toBeUndefined();
-    expect(opus46_1m.icon.displayName ?? opus46_1m.icon.name).toContain("Sparkles");
+    expect(opus46_1m.icon).toBe("generate");
   });
 
   it("selected model gets checkmark in name", () => {
@@ -341,7 +355,7 @@ describe("groupCommandsByCategory — keyboard navigation invariant", () => {
     id,
     name: id,
     category,
-    icon: stubIcon,
+    icon: "search",
     execute: () => {},
   });
 
@@ -410,5 +424,30 @@ describe("groupCommandsByCategory — keyboard navigation invariant", () => {
     for (const cat of CATEGORY_ORDER) {
       expect(declared).toContain(cat);
     }
+  });
+});
+
+describe("show Claudette terminal command", () => {
+  it("is offered for a selected workspace when the Claudette terminal is on", () => {
+    const show = vi.fn();
+    const ctx = makeContext({ selectedWorkspaceId: "ws-1", showClaudetteTerminal: show });
+    const cmd = buildCommands(ctx).find((c) => c.id === "show-claudette-terminal");
+    expect(cmd).toBeDefined();
+    cmd!.execute();
+    expect(show).toHaveBeenCalledTimes(1);
+    expect(ctx.close).toHaveBeenCalled();
+  });
+
+  it("is hidden while the setting is off or no workspace is selected", () => {
+    expect(
+      buildCommands(makeContext({ selectedWorkspaceId: "ws-1" })).some(
+        (c) => c.id === "show-claudette-terminal",
+      ),
+    ).toBe(false);
+    expect(
+      buildCommands(makeContext({ selectedWorkspaceId: null, showClaudetteTerminal: vi.fn() })).some(
+        (c) => c.id === "show-claudette-terminal",
+      ),
+    ).toBe(false);
   });
 });

@@ -9,9 +9,12 @@ pub enum AgentBackendKind {
     OpenAiApi,
     CodexSubscription,
     CodexNative,
+    Antigravity,
     CustomAnthropic,
     #[serde(rename = "custom_openai")]
     CustomOpenAi,
+    #[serde(rename = "custom_acp")]
+    CustomAcp,
 }
 
 impl AgentBackendKind {
@@ -42,6 +45,8 @@ impl AgentBackendKind {
             | Self::OpenAiApi
             | Self::CustomOpenAi => AgentBackendRuntimeHarness::ClaudeCode,
             Self::CodexNative => AgentBackendRuntimeHarness::CodexAppServer,
+            Self::Antigravity => AgentBackendRuntimeHarness::AntigravityAcp,
+            Self::CustomAcp => AgentBackendRuntimeHarness::Acp,
         }
     }
 
@@ -57,6 +62,8 @@ impl AgentBackendKind {
             | Self::OpenAiApi
             | Self::CustomOpenAi => &[AgentBackendRuntimeHarness::ClaudeCode],
             Self::CodexNative => &[AgentBackendRuntimeHarness::CodexAppServer],
+            Self::Antigravity => &[AgentBackendRuntimeHarness::AntigravityAcp],
+            Self::CustomAcp => &[AgentBackendRuntimeHarness::Acp],
         }
     }
 }
@@ -67,6 +74,23 @@ pub enum AgentBackendRuntimeHarness {
     #[default]
     ClaudeCode,
     CodexAppServer,
+    AntigravityAcp,
+    Acp,
+}
+
+/// The wire protocol an HTTP endpoint is spoken to with. Only meaningful
+/// for [`AgentBackendKind::OpenAiApi`], whose card can be pointed at any
+/// compatible endpoint: some implement OpenAI's Responses API, others
+/// expose Anthropic's Messages API (often for every model they serve),
+/// which Claude Code speaks natively.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentBackendApiProtocol {
+    /// `POST /v1/responses`, reached through Claudette's translating gateway.
+    #[serde(rename = "openai_responses")]
+    OpenAiResponses,
+    /// `POST /v1/messages`, reached by Claude Code directly.
+    AnthropicMessages,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,6 +136,28 @@ impl AgentBackendCapabilities {
             vision: false,
         }
     }
+
+    pub fn antigravity() -> Self {
+        Self {
+            thinking: true,
+            effort: true,
+            fast_mode: false,
+            one_m_context: true,
+            tools: true,
+            vision: true,
+        }
+    }
+
+    pub fn acp() -> Self {
+        Self {
+            thinking: true,
+            effort: true,
+            fast_mode: false,
+            one_m_context: false,
+            tools: true,
+            vision: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,6 +189,31 @@ pub struct AgentBackendConfig {
     /// configs forward-compatible without a migration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_harness: Option<AgentBackendRuntimeHarness>,
+    /// Model ids the user unchecked in Settings, to keep them out of the
+    /// chat model picker. Empty lists every model, and a model the backend
+    /// starts reporting later is listed until it is unchecked too. Only the
+    /// picker reads this; model resolution still accepts any id the backend
+    /// reports, so an endpoint with hundreds of models can be narrowed
+    /// without making the rest unusable. `serde(default)` keeps configs
+    /// written by older builds loading without a migration.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_models: Vec<String>,
+    /// The user's protocol choice for this endpoint. `None` means
+    /// auto-detect, which falls back to [`Self::detected_api_protocol`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_protocol: Option<AgentBackendApiProtocol>,
+    /// What the last probe of the endpoint found. Owned by the backend:
+    /// a value arriving from the frontend is never trusted, and a base
+    /// URL change discards it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_api_protocol: Option<AgentBackendApiProtocol>,
+    /// Executable name or path for `custom_acp` backends (e.g. `gemini`, `goose`, `opencode`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Arguments passed to `command` when launching a `custom_acp` stdio server
+    /// (e.g. `["--experimental-acp"]` or `["acp"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
 }
 
 impl AgentBackendConfig {
@@ -157,6 +228,22 @@ impl AgentBackendConfig {
             Some(harness) if self.kind.available_harnesses().contains(&harness) => harness,
             _ => self.kind.default_harness(),
         }
+    }
+}
+
+impl AgentBackendConfig {
+    /// The protocol this backend's endpoint is spoken to with: the user's
+    /// choice, else what detection found, else OpenAI Responses (the only
+    /// protocol the card spoke before detection existed). Always
+    /// `OpenAiResponses` for kinds other than `OpenAiApi`, which have no
+    /// such choice.
+    pub fn effective_api_protocol(&self) -> AgentBackendApiProtocol {
+        if self.kind != AgentBackendKind::OpenAiApi {
+            return AgentBackendApiProtocol::OpenAiResponses;
+        }
+        self.api_protocol
+            .or(self.detected_api_protocol)
+            .unwrap_or(AgentBackendApiProtocol::OpenAiResponses)
     }
 }
 
@@ -177,6 +264,11 @@ impl AgentBackendConfig {
             model_discovery: false,
             has_secret: false,
             runtime_harness: None,
+            hidden_models: Vec::new(),
+            api_protocol: None,
+            detected_api_protocol: None,
+            command: None,
+            args: Vec::new(),
         }
     }
 
@@ -203,6 +295,11 @@ impl AgentBackendConfig {
             model_discovery: true,
             has_secret: false,
             runtime_harness: None,
+            hidden_models: Vec::new(),
+            api_protocol: None,
+            detected_api_protocol: None,
+            command: None,
+            args: Vec::new(),
         }
     }
 
@@ -222,6 +319,11 @@ impl AgentBackendConfig {
             model_discovery: true,
             has_secret: false,
             runtime_harness: None,
+            hidden_models: Vec::new(),
+            api_protocol: None,
+            detected_api_protocol: None,
+            command: None,
+            args: Vec::new(),
         }
     }
 
@@ -241,6 +343,11 @@ impl AgentBackendConfig {
             model_discovery: true,
             has_secret: false,
             runtime_harness: None,
+            hidden_models: Vec::new(),
+            api_protocol: None,
+            detected_api_protocol: None,
+            command: None,
+            args: Vec::new(),
         }
     }
 
@@ -251,17 +358,30 @@ impl AgentBackendConfig {
             kind: AgentBackendKind::CodexNative,
             base_url: None,
             enabled: true,
-            default_model: Some("gpt-5.4".to_string()),
+            // Seeded fallbacks for before the app-server's `model/list` has
+            // been queried (or when it can't be). GPT-6.2 Sol is Codex's
+            // default catalog selection (CLI 0.171.0); GPT-6.2 Astra is the
+            // frontier tier and GPT-6 Luna the high-volume tier. Windows are
+            // Codex's per-session defaults rather than the API maximums (up to
+            // 1M via `model_context_window`): 500K for Sol, 272K for Astra and
+            // Luna. That's what the context meter should reflect.
+            default_model: Some("gpt-6.2-sol".to_string()),
             manual_models: vec![
                 AgentBackendModel {
-                    id: "gpt-5.4".to_string(),
-                    label: "GPT-5.4".to_string(),
+                    id: "gpt-6.2-sol".to_string(),
+                    label: "GPT-6.2 Sol".to_string(),
+                    context_window_tokens: 500_000,
+                    discovered: false,
+                },
+                AgentBackendModel {
+                    id: "gpt-6.2-astra".to_string(),
+                    label: "GPT-6.2 Astra".to_string(),
                     context_window_tokens: 272_000,
                     discovered: false,
                 },
                 AgentBackendModel {
-                    id: "gpt-5.3-codex".to_string(),
-                    label: "GPT-5.3 Codex".to_string(),
+                    id: "gpt-6-luna".to_string(),
+                    label: "GPT-6 Luna".to_string(),
                     context_window_tokens: 272_000,
                     discovered: false,
                 },
@@ -273,6 +393,54 @@ impl AgentBackendConfig {
             model_discovery: true,
             has_secret: false,
             runtime_harness: None,
+            hidden_models: Vec::new(),
+            api_protocol: None,
+            detected_api_protocol: None,
+            command: None,
+            args: Vec::new(),
+        }
+    }
+
+    pub fn builtin_antigravity() -> Self {
+        Self {
+            id: "antigravity".to_string(),
+            label: "Antigravity".to_string(),
+            kind: AgentBackendKind::Antigravity,
+            base_url: None,
+            enabled: false,
+            default_model: Some("gemini-4-neon".to_string()),
+            manual_models: vec![
+                AgentBackendModel {
+                    id: "gemini-4-neon".to_string(),
+                    label: "Gemini 4 Neon".to_string(),
+                    context_window_tokens: 1_048_576,
+                    discovered: false,
+                },
+                AgentBackendModel {
+                    id: "gemini-4-argon".to_string(),
+                    label: "Gemini 4 Argon".to_string(),
+                    context_window_tokens: 1_048_576,
+                    discovered: false,
+                },
+                AgentBackendModel {
+                    id: "gemini-3.8-flash".to_string(),
+                    label: "Gemini 3.8 Flash".to_string(),
+                    context_window_tokens: 1_048_576,
+                    discovered: false,
+                },
+            ],
+            discovered_models: Vec::new(),
+            auth_ref: Some("antigravity-cli".to_string()),
+            capabilities: AgentBackendCapabilities::antigravity(),
+            context_window_default: 1_048_576,
+            model_discovery: true,
+            has_secret: false,
+            runtime_harness: None,
+            hidden_models: Vec::new(),
+            api_protocol: None,
+            detected_api_protocol: None,
+            command: None,
+            args: Vec::new(),
         }
     }
 }
@@ -284,6 +452,15 @@ pub struct AgentBackendRuntime {
     pub harness: AgentBackendRuntimeHarness,
     pub env: Vec<(String, String)>,
     pub hash: String,
+    /// Executable name or path for [`AgentBackendRuntimeHarness::Acp`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_command: Option<String>,
+    /// Arguments for [`AgentBackendRuntimeHarness::Acp`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acp_args: Vec<String>,
+    /// Display label for [`AgentBackendRuntimeHarness::Acp`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_label: Option<String>,
 }
 
 impl AgentBackendRuntime {
@@ -331,11 +508,31 @@ mod tests {
         assert!(!backend.capabilities.vision);
         assert_eq!(backend.context_window_default, 272_000);
         assert!(!backend.manual_models.is_empty());
+        assert_eq!(
+            backend
+                .manual_models
+                .iter()
+                .map(|model| (model.id.as_str(), model.context_window_tokens))
+                .collect::<Vec<_>>(),
+            vec![
+                ("gpt-6.2-sol", 500_000),
+                ("gpt-6.2-astra", 272_000),
+                ("gpt-6-luna", 272_000),
+            ],
+        );
+        // The seeded default must be one of the seeded fallbacks, so a fresh
+        // install resolves a model before discovery has run.
+        let default_model = backend
+            .default_model
+            .as_deref()
+            .expect("codex seeds a default");
+        assert_eq!(default_model, "gpt-6.2-sol");
         assert!(
             backend
                 .manual_models
                 .iter()
-                .all(|model| model.context_window_tokens == 272_000)
+                .any(|model| model.id == default_model),
+            "default `{default_model}` must appear in manual_models",
         );
     }
 
@@ -374,6 +571,10 @@ mod tests {
                 AgentBackendRuntimeHarness::CodexAppServer,
             ),
             (
+                AgentBackendKind::Antigravity,
+                AgentBackendRuntimeHarness::AntigravityAcp,
+            ),
+            (
                 AgentBackendKind::CustomAnthropic,
                 AgentBackendRuntimeHarness::ClaudeCode,
             ),
@@ -381,6 +582,7 @@ mod tests {
                 AgentBackendKind::CustomOpenAi,
                 AgentBackendRuntimeHarness::ClaudeCode,
             ),
+            (AgentBackendKind::CustomAcp, AgentBackendRuntimeHarness::Acp),
         ];
         for (kind, expected) in cases {
             assert_eq!(
@@ -461,6 +663,8 @@ mod tests {
         match harness {
             AgentBackendRuntimeHarness::ClaudeCode => "claude_code",
             AgentBackendRuntimeHarness::CodexAppServer => "codex_app_server",
+            AgentBackendRuntimeHarness::AntigravityAcp => "antigravity_acp",
+            AgentBackendRuntimeHarness::Acp => "acp",
         }
     }
 
@@ -471,8 +675,10 @@ mod tests {
             AgentBackendKind::OpenAiApi => "openai_api",
             AgentBackendKind::CodexSubscription => "codex_subscription",
             AgentBackendKind::CodexNative => "codex_native",
+            AgentBackendKind::Antigravity => "antigravity",
             AgentBackendKind::CustomAnthropic => "custom_anthropic",
             AgentBackendKind::CustomOpenAi => "custom_openai",
+            AgentBackendKind::CustomAcp => "custom_acp",
         }
     }
 
@@ -491,8 +697,10 @@ mod tests {
             AgentBackendKind::OpenAiApi,
             AgentBackendKind::CodexSubscription,
             AgentBackendKind::CodexNative,
+            AgentBackendKind::Antigravity,
             AgentBackendKind::CustomAnthropic,
             AgentBackendKind::CustomOpenAi,
+            AgentBackendKind::CustomAcp,
         ];
 
         // Fixture must list exactly the variants Rust knows about — no
@@ -571,6 +779,7 @@ mod tests {
             AgentBackendConfig::builtin_openai_api(),
             AgentBackendConfig::builtin_codex_subscription(),
             AgentBackendConfig::builtin_codex_native(),
+            AgentBackendConfig::builtin_antigravity(),
         ];
         for backend in builtins {
             assert!(
@@ -579,6 +788,92 @@ mod tests {
                 backend.kind,
             );
         }
+    }
+
+    #[test]
+    fn hidden_models_round_trip_and_default_to_empty_for_older_configs() {
+        // A config written before `hidden_models` existed has no such key.
+        let mut stored = serde_json::to_value(AgentBackendConfig::builtin_openai_api()).unwrap();
+        assert!(
+            stored.get("hidden_models").is_none(),
+            "an empty list must not be written, so older builds see an unchanged shape",
+        );
+        let loaded: AgentBackendConfig = serde_json::from_value(stored.clone()).unwrap();
+        assert!(loaded.hidden_models.is_empty());
+
+        stored["hidden_models"] = serde_json::json!(["deepseek-chat", "kimi-k2"]);
+        let loaded: AgentBackendConfig = serde_json::from_value(stored).unwrap();
+        assert_eq!(loaded.hidden_models, vec!["deepseek-chat", "kimi-k2"]);
+        let saved = serde_json::to_value(&loaded).unwrap();
+        assert_eq!(
+            saved["hidden_models"],
+            serde_json::json!(["deepseek-chat", "kimi-k2"])
+        );
+    }
+
+    #[test]
+    fn api_protocol_defaults_to_responses_and_prefers_the_users_choice() {
+        use AgentBackendApiProtocol::{AnthropicMessages, OpenAiResponses};
+
+        // A config written before these fields existed has neither key,
+        // and keeps the one protocol the card spoke then.
+        let stored = serde_json::to_value(AgentBackendConfig::builtin_openai_api()).unwrap();
+        assert!(stored.get("api_protocol").is_none());
+        assert!(stored.get("detected_api_protocol").is_none());
+        let mut backend: AgentBackendConfig = serde_json::from_value(stored).unwrap();
+        assert_eq!(backend.effective_api_protocol(), OpenAiResponses);
+
+        backend.detected_api_protocol = Some(AnthropicMessages);
+        assert_eq!(backend.effective_api_protocol(), AnthropicMessages);
+
+        // The user's choice beats detection, in both directions.
+        backend.api_protocol = Some(OpenAiResponses);
+        assert_eq!(backend.effective_api_protocol(), OpenAiResponses);
+        backend.detected_api_protocol = Some(OpenAiResponses);
+        backend.api_protocol = Some(AnthropicMessages);
+        assert_eq!(backend.effective_api_protocol(), AnthropicMessages);
+
+        let saved = serde_json::to_value(&backend).unwrap();
+        assert_eq!(saved["api_protocol"], "anthropic_messages");
+        assert_eq!(saved["detected_api_protocol"], "openai_responses");
+
+        // Other kinds have no protocol choice, whatever a stored blob says.
+        let mut ollama = AgentBackendConfig::builtin_ollama();
+        ollama.api_protocol = Some(AnthropicMessages);
+        assert_eq!(ollama.effective_api_protocol(), OpenAiResponses);
+    }
+
+    #[test]
+    fn builtin_antigravity_uses_acp_harness_shape() {
+        let backend = AgentBackendConfig::builtin_antigravity();
+
+        assert_eq!(backend.id, "antigravity");
+        assert_eq!(backend.label, "Antigravity");
+        assert_eq!(backend.kind, AgentBackendKind::Antigravity);
+        assert_eq!(
+            backend.effective_harness(),
+            AgentBackendRuntimeHarness::AntigravityAcp
+        );
+        assert!(!backend.enabled);
+        assert!(!backend.kind.needs_gateway());
+        assert!(!backend.kind.is_anthropic_compatible());
+        assert!(backend.model_discovery);
+        assert!(backend.capabilities.thinking);
+        assert!(backend.capabilities.effort);
+        assert!(backend.capabilities.vision);
+        assert!(!backend.capabilities.fast_mode);
+        assert_eq!(backend.context_window_default, 1_048_576);
+        let default_model = backend
+            .default_model
+            .as_deref()
+            .expect("antigravity seeds a default");
+        assert!(
+            backend
+                .manual_models
+                .iter()
+                .any(|model| model.id == default_model),
+            "default `{default_model}` must appear in manual_models",
+        );
     }
 
     #[test]

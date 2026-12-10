@@ -1,12 +1,25 @@
-import { useCallback, useEffect, useMemo, useReducer, type MouseEvent } from "react";
-import { ChevronRight, WandSparkles } from "lucide-react";
+import { parseToolInput } from "../../utils/toolInput";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useReducer,
+  type MouseEvent,
+} from "react";
+import { Icon } from "../ui";
 import type { ToolActivity } from "../../stores/useAppStore";
 import { useAppStore } from "../../stores/useAppStore";
-import { extractToolSummary, relativizePath } from "../../hooks/toolSummary";
+import { relativizePath } from "../../hooks/toolSummary";
 import { getCachedHighlight, highlightCode } from "../../utils/highlight";
 import { HighlightedPlainText } from "./HighlightedPlainText";
 import styles from "./ChatPanel.module.css";
-import { toolColor } from "./chatHelpers";
+import groupStyles from "./ToolCallGroup.module.css";
+import { AgentStatus } from "../ui/AgentStatus";
+import type { AgentStatusState } from "../../utils/agentStatusState";
+import { toolCallReadLines } from "./toolCallRowMeta";
+import { useTranslation } from "react-i18next";
+import { toolGlyphName } from "./toolGlyph";
 import { CodeBlock } from "./CodeBlock";
 import { InlineEditSummary } from "./EditChangeSummary";
 import {
@@ -14,11 +27,21 @@ import {
   summarizeToolActivityEdit,
 } from "./editActivitySummary";
 import { resolveToolSummary } from "./toolMetadata";
-import { isSkillActivity, skillActivationName } from "./toolActivityGroups";
+import { activitySummaryText } from "./agentToolCallRendering";
+import {
+  isAdvisorActivity,
+  isSkillActivity,
+  skillActivationName,
+} from "./toolActivityGroups";
+import { AdvisorBlock } from "./AdvisorBlock";
 import { parseMcpToolName } from "./mcpToolName";
 import { tryOpenAgentFileTab } from "../../utils/agentFiles";
 import type { DiffLayer } from "../../types/diff";
 import { parseAskUserQuestion } from "../../hooks/parseAgentQuestion";
+import { DocumentToolCard } from "./documents/DocumentToolCard";
+import { isDocCardActivity } from "./documents/docToolCall";
+import { docCardModel } from "./documents/docCardModel";
+import { documentRowSummary } from "./documents/docRowSummary";
 
 interface ToolActivityRowProps {
   activity: ToolActivity;
@@ -34,6 +57,15 @@ interface ToolActivityRowProps {
    *  header already shows the server name): drop the redundant
    *  `mcp__<server>__` prefix and display the bare tool name. */
   mcp?: boolean;
+  /** Set for rows of a grouped tool-call block: renders the row flat with
+   *  a meta column (Read line count) and this status glyph at its end. */
+  status?: AgentStatusState;
+  /** The row belongs to the running turn. Only the advisor marker reads
+   *  it: a consultation with no result is in progress while the turn runs,
+   *  and was cut off once the turn has ended. */
+  live?: boolean;
+  /** The chat session the row belongs to (document cards act on it). */
+  sessionId?: string;
 }
 
 interface ToolDetails {
@@ -41,9 +73,13 @@ interface ToolDetails {
   lang: string | null;
 }
 
-export function ToolActivityRow(props: ToolActivityRowProps) {
+// Memoized: completed turns re-render with the transcript, and a row's props
+// only change when its own activity object does.
+export const ToolActivityRow = memo(function ToolActivityRow(
+  props: ToolActivityRowProps,
+) {
   // Skill invocations get a distinct, non-expandable presentation — a
-  // "<skill> activated" marker with the wand icon — instead of the
+  // "Loaded skill <skill>" marker with the skill glyph — instead of the
   // generic tool row, so a glance at the transcript shows which skills
   // the agent pulled in. Dispatched here (rather than an early return
   // inside the body) so the generic row's hooks stay unconditional.
@@ -56,8 +92,23 @@ export function ToolActivityRow(props: ToolActivityRowProps) {
       />
     );
   }
+  if (isAdvisorActivity(props.activity)) {
+    return (
+      <AdvisorBlock
+        activity={props.activity}
+        searchQuery={props.searchQuery}
+        inline={props.inline}
+        live={props.live}
+      />
+    );
+  }
+  // A document call whose result is not the documented shape (or that has
+  // none once the turn ended) falls through to the ordinary row.
+  if (isDocCardActivity(props.activity) && docCardModel(props.activity, !!props.live)) {
+    return <DocumentToolCard {...props} />;
+  }
   return <GenericToolActivityRow {...props} />;
-}
+});
 
 function SkillActivationRow({
   activity,
@@ -68,6 +119,7 @@ function SkillActivationRow({
   searchQuery: string;
   inline?: boolean;
 }) {
+  const { t } = useTranslation("chat");
   const skillName = skillActivationName(activity);
   return (
     <div
@@ -80,15 +132,15 @@ function SkillActivationRow({
             : styles.skillActivation
         }
       >
-        <WandSparkles
-          size={13}
+        <Icon name="skill"
+          size={14}
           aria-hidden="true"
           className={styles.skillActivationIcon}
         />
+        <span className={styles.skillActivationSuffix}>{t("skill_loaded")}</span>
         <span className={styles.skillActivationName}>
           <HighlightedPlainText text={skillName} query={searchQuery} />
         </span>
-        <span className={styles.skillActivationSuffix}> activated</span>
       </div>
     </div>
   );
@@ -99,18 +151,21 @@ function GenericToolActivityRow({
   searchQuery,
   worktreePath,
   mcp,
+  status,
 }: ToolActivityRowProps) {
+  const { t } = useTranslation("chat");
   const expanded = useAppStore((s) => !!s.expandedToolUseIds[activity.toolUseId]);
   const toggleToolUseExpanded = useAppStore((s) => s.toggleToolUseExpanded);
   const extendedToolCallOutput = useAppStore((s) => s.extendedToolCallOutput);
-  const selectedWorkspaceId = useAppStore((s) => s.selectedWorkspaceId);
-  const diffFiles = useAppStore((s) => s.diffFiles);
-  const diffStagedFiles = useAppStore((s) => s.diffStagedFiles);
-  const openDiffTab = useAppStore((s) => s.openDiffTab);
-  const openFileTab = useAppStore((s) => s.openFileTab);
-  const setDiffSelectedCommitHash = useAppStore((s) => s.setDiffSelectedCommitHash);
-  const editSummary = summarizeToolActivityEdit(activity);
-  const summary = activitySummaryText(activity);
+  // Derived from the input JSON only; memoized so a re-render (search
+  // keystroke, transcript update) doesn't re-parse it.
+  const editSummary = useMemo(
+    () => summarizeToolActivityEdit(activity),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the fields it reads
+    [activity.toolName, activity.inputJson],
+  );
+  const summary = documentRowSummary(activity) ?? activitySummaryText(activity);
+  const readLines = status ? toolCallReadLines(activity) : null;
   // Inside an MCP container the server is already in the group header, so
   // show just the bare tool name (`search_datadog_dashboards`) instead of
   // the full `mcp__datadog__search_datadog_dashboards`.
@@ -136,8 +191,19 @@ function GenericToolActivityRow({
     };
   }, [cachedHtml, details.content, details.lang, expanded, extendedToolCallOutput]);
 
+  // Diff state is read at click time rather than subscribed to: every row in
+  // every completed turn used to re-render on each diff refresh just to
+  // keep this handler's closure current.
   const openEditedFile = useCallback(
     (filePath: string) => {
+      const {
+        selectedWorkspaceId,
+        diffFiles,
+        diffStagedFiles,
+        openDiffTab,
+        openFileTab,
+        setDiffSelectedCommitHash,
+      } = useAppStore.getState();
       if (!selectedWorkspaceId) return;
       // Agent-managed files (plans, memory) live outside the worktree, so
       // they have no diff entry and no worktree-relative form — route them
@@ -152,15 +218,7 @@ function GenericToolActivityRow({
       }
       openFileTab(selectedWorkspaceId, relativePath);
     },
-    [
-      diffFiles,
-      diffStagedFiles,
-      openDiffTab,
-      openFileTab,
-      selectedWorkspaceId,
-      setDiffSelectedCommitHash,
-      worktreePath,
-    ],
+    [worktreePath],
   );
 
   // The visible row shows the stripped `displayName`, but the toggle's
@@ -170,8 +228,13 @@ function GenericToolActivityRow({
   const label = `${expanded ? "Collapse" : "Expand"} ${activity.toolName} input details`;
 
   return (
-    <div key={activity.toolUseId} className={styles.toolActivity}>
-      <div className={styles.toolHeader}>
+    <div
+      key={activity.toolUseId}
+      className={status ? `${styles.toolActivity} ${groupStyles.row}` : styles.toolActivity}
+    >
+      <div
+        className={status ? `${styles.toolHeader} ${groupStyles.rowHeader}` : styles.toolHeader}
+      >
         {extendedToolCallOutput && (
           <button
             type="button"
@@ -186,8 +249,18 @@ function GenericToolActivityRow({
               toggleToolUseExpanded(activity.toolUseId);
             }}
           >
-            <ChevronRight size={13} aria-hidden="true" />
+            <Icon name="chevron-right" size={14} aria-hidden="true" />
           </button>
+        )}
+        {/* Inside an MCP group the header already carries the connector,
+            and an edit summary draws its own pencil. */}
+        {!mcp && !editSummary && (
+          <Icon
+            name={toolGlyphName(activity.toolName)}
+            size={14}
+            aria-hidden="true"
+            className={styles.toolGlyph}
+          />
         )}
         {editSummary ? (
           <InlineEditSummary
@@ -197,12 +270,7 @@ function GenericToolActivityRow({
             onOpenFile={openEditedFile}
           />
         ) : (
-          <span
-            className={styles.toolName}
-            style={{ color: toolColor(activity.toolName) }}
-          >
-            {displayName}
-          </span>
+          <span className={styles.toolName}>{displayName}</span>
         )}
         {!editSummary && summary && (
           <span className={styles.toolSummary}>
@@ -210,6 +278,16 @@ function GenericToolActivityRow({
               text={relativizePath(summary, worktreePath)}
               query={searchQuery}
             />
+          </span>
+        )}
+        {status && (
+          <span className={groupStyles.rowEnd}>
+            {readLines != null && (
+              <span className={groupStyles.rowMeta}>
+                {t("tool_meta_lines", { count: readLines })}
+              </span>
+            )}
+            <AgentStatus state={status} decorative={false} />
           </span>
         )}
       </div>
@@ -231,15 +309,6 @@ function GenericToolActivityRow({
         </CodeBlock>
       )}
     </div>
-  );
-}
-
-function activitySummaryText(activity: ToolActivity): string {
-  return (
-    activity.summary ||
-    activity.agentDescription ||
-    extractToolSummary(activity.toolName, activity.inputJson) ||
-    ""
   );
 }
 
@@ -265,7 +334,7 @@ function findDiffTarget(
 }
 
 function toolDetails(activity: ToolActivity): ToolDetails {
-  const input = parseObject(activity.inputJson);
+  const input = parseToolInput(activity.inputJson);
   const display = resolveToolSummary(activity.toolName, activity.inputJson);
   const readableInput = input ? readableToolInput(activity.toolName, input) : null;
 
@@ -286,15 +355,7 @@ function toolDetails(activity: ToolActivity): ToolDetails {
   return { content: activity.inputJson || "{}", lang: null };
 }
 
-function parseObject(inputJson: string): Record<string, unknown> | null {
-  try {
-    const parsed = JSON.parse(inputJson);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-    return parsed as Record<string, unknown>;
-  } catch {
-    return null;
-  }
-}
+
 
 function shouldShowStructuredInput(
   input: Record<string, unknown>,

@@ -55,6 +55,18 @@ export interface SettingsSlice {
   setToolDisplayMode: (mode: ToolDisplayMode) => void;
   extendedToolCallOutput: boolean;
   setExtendedToolCallOutput: (enabled: boolean) => void;
+  /// Draw ```metrics / ```chart / ```table / ```status fences in chat as data
+  /// blocks (and prompt agents to write them). On by default; persisted as
+  /// the `rich_blocks_enabled` app setting, where only "false" turns it off.
+  /// Hydrated in App.tsx at boot; read via `useRichBlocksEnabled`.
+  richBlocksEnabled: boolean;
+  setRichBlocksEnabled: (enabled: boolean) => void;
+  /// Whether individual factory subagent (worker/reviewer) completions and
+  /// activity trigger sounds, notifications, and unread workspace badges.
+  /// Off by default; persisted as `factory_subagent_notifications` and
+  /// hydrated in App.tsx at boot.
+  factorySubagentNotifications: boolean;
+  setFactorySubagentNotifications: (enabled: boolean) => void;
 
   // Claudette Terminal (read-only mirror of agent shell + workspace provisioning output)
   claudetteTerminalEnabled: boolean;
@@ -70,8 +82,6 @@ export interface SettingsSlice {
   setProjectViewIssuesPrsEnabled: (enabled: boolean) => void;
 
   // Experimental
-  usageInsightsEnabled: boolean;
-  setUsageInsightsEnabled: (enabled: boolean) => void;
   /** Experimental "Claudette MCP": agent-initiated interaction tools
    *  (ask_user / request_review / present_conclusion). Off by default. */
   claudetteMcpEnabled: boolean;
@@ -84,6 +94,8 @@ export interface SettingsSlice {
   setAlternativeBackendsEnabled: (enabled: boolean) => void;
   codexEnabled: boolean;
   setCodexEnabled: (enabled: boolean) => void;
+  antigravityEnabled: boolean;
+  setAntigravityEnabled: (enabled: boolean) => void;
   agentBackends: AgentBackendConfig[];
   setAgentBackends: (backends: AgentBackendConfig[]) => void;
   defaultAgentBackendId: string;
@@ -189,6 +201,11 @@ export const createSettingsSlice: StateCreator<
   extendedToolCallOutput: false,
   setExtendedToolCallOutput: (enabled) =>
     set({ extendedToolCallOutput: enabled }),
+  richBlocksEnabled: true,
+  setRichBlocksEnabled: (enabled) => set({ richBlocksEnabled: enabled }),
+  factorySubagentNotifications: false,
+  setFactorySubagentNotifications: (enabled) =>
+    set({ factorySubagentNotifications: enabled }),
 
   claudetteTerminalEnabled: true,
   setClaudetteTerminalEnabled: (enabled) =>
@@ -196,8 +213,6 @@ export const createSettingsSlice: StateCreator<
   projectViewIssuesPrsEnabled: false,
   setProjectViewIssuesPrsEnabled: (enabled) =>
     set({ projectViewIssuesPrsEnabled: enabled }),
-  usageInsightsEnabled: false,
-  setUsageInsightsEnabled: (enabled) => set({ usageInsightsEnabled: enabled }),
   claudetteMcpEnabled: false,
   setClaudetteMcpEnabled: (enabled) => set({ claudetteMcpEnabled: enabled }),
   disable1mContext: false,
@@ -208,6 +223,7 @@ export const createSettingsSlice: StateCreator<
       alternativeBackendsAvailable: available,
       alternativeBackendsEnabled: available ? state.alternativeBackendsEnabled : false,
       codexEnabled: available ? state.codexEnabled : false,
+      antigravityEnabled: available ? state.antigravityEnabled : false,
     })),
   alternativeBackendsEnabled: false,
   setAlternativeBackendsEnabled: (enabled) =>
@@ -218,6 +234,11 @@ export const createSettingsSlice: StateCreator<
   setCodexEnabled: (enabled) =>
     set((state) => ({
       codexEnabled: state.alternativeBackendsAvailable && enabled,
+    })),
+  antigravityEnabled: false,
+  setAntigravityEnabled: (enabled) =>
+    set((state) => ({
+      antigravityEnabled: state.alternativeBackendsAvailable && enabled,
     })),
   agentBackends: [],
   setAgentBackends: (backends) => set({ agentBackends: backends }),

@@ -1,16 +1,7 @@
 import { memo, useId, useMemo, useState } from "react";
-import {
-  Check,
-  ChevronRight,
-  Circle,
-  CircleSlash,
-  GitPullRequestArrow,
-  GitPullRequestDraft,
-  GitMerge,
-  GitPullRequestClosed,
-  ExternalLink,
-  LoaderCircle,
-} from "lucide-react";
+import { Icon, type IconName } from "../ui";
+import type { ParseKeys } from "i18next";
+import { useTranslation } from "react-i18next";
 import { openUrl } from "../../services/tauri";
 import { usePrBannerData, type BannerStatus } from "../../hooks/usePrBannerData";
 import type { CiCheck } from "../../types/plugin";
@@ -24,57 +15,58 @@ import styles from "./PrStatusBanner.module.css";
 const STATUS_CONFIG: Record<
   BannerStatus,
   {
-    text: string;
-    icon: typeof GitPullRequestArrow;
+    textKey: ParseKeys;
+    icon: IconName;
     bannerClass: string;
     fgClass: string;
   }
 > = {
   ready: {
-    text: "Ready to merge",
-    icon: GitPullRequestArrow,
+    textKey: "pr_banner_ready",
+    icon: "pull-request",
     bannerClass: styles.bannerReady,
     fgClass: styles.fgReady,
   },
   "ci-pending": {
-    text: "CI running",
-    icon: GitPullRequestArrow,
+    textKey: "pr_banner_ci_pending",
+    icon: "pull-request",
     bannerClass: styles.bannerPending,
     fgClass: styles.fgPending,
   },
   "ci-failed": {
-    text: "CI failed",
-    icon: GitPullRequestArrow,
+    textKey: "pr_banner_ci_failed",
+    icon: "pull-request",
     bannerClass: styles.bannerFailed,
     fgClass: styles.fgFailed,
   },
   open: {
-    text: "Open",
-    icon: GitPullRequestArrow,
+    textKey: "pr_banner_open",
+    icon: "pull-request",
     bannerClass: styles.bannerOpen,
     fgClass: styles.fgOpen,
   },
   draft: {
-    text: "Draft",
-    icon: GitPullRequestDraft,
+    textKey: "pr_banner_draft",
+    icon: "pr-draft",
     bannerClass: styles.bannerDraft,
     fgClass: styles.fgDraft,
   },
   merged: {
-    text: "Merged",
-    icon: GitMerge,
+    textKey: "pr_banner_merged",
+    icon: "merge",
     bannerClass: styles.bannerMerged,
     fgClass: styles.fgMerged,
   },
   closed: {
-    text: "Closed",
-    icon: GitPullRequestClosed,
+    textKey: "pr_banner_closed",
+    icon: "pr-closed",
     bannerClass: styles.bannerClosed,
     fgClass: styles.fgClosed,
   },
 };
 
 export const PrStatusBanner = memo(function PrStatusBanner() {
+  const { t } = useTranslation();
   const { pr, checks, status } = usePrBannerData();
   const [checksOpen, setChecksOpen] = useState(false);
   const checksPanelId = useId();
@@ -84,7 +76,6 @@ export const PrStatusBanner = memo(function PrStatusBanner() {
   if (!pr || !status) return null;
 
   const config = STATUS_CONFIG[status];
-  const Icon = config.icon;
   const hasChecks = sortedChecks.length > 0;
 
   return (
@@ -93,11 +84,11 @@ export const PrStatusBanner = memo(function PrStatusBanner() {
         type="button"
         className={`${styles.prPill} ${config.fgClass}`}
         onClick={() => openUrl(pr.url)}
-        title={`Open PR #${pr.number} in browser`}
+        title={t("pr_banner_open_in_browser", { number: pr.number })}
       >
-        <Icon size={14} />
+        <Icon name={config.icon} size={14} />
         <span className={styles.prNumber}>#{pr.number}</span>
-        <ExternalLink size={14} className={styles.externalIcon} />
+        <Icon name="open-external" size={14} className={styles.externalIcon} />
       </button>
 
       {hasChecks ? (
@@ -110,9 +101,9 @@ export const PrStatusBanner = memo(function PrStatusBanner() {
           aria-haspopup="dialog"
           title={checksSummary.title}
         >
-          <span className={styles.statusText}>{config.text}</span>
+          <span className={styles.statusText}>{t(config.textKey)}</span>
           <span className={styles.statusCount}>{checksSummary.total}</span>
-          <ChevronRight
+          <Icon name="chevron-right"
             size={14}
             className={`${styles.statusChevron} ${checksOpen ? styles.chevronOpen : ""}`}
             aria-hidden="true"
@@ -120,7 +111,7 @@ export const PrStatusBanner = memo(function PrStatusBanner() {
         </button>
       ) : (
         <span className={`${styles.statusText} ${styles.statusSolo} ${config.fgClass}`}>
-          {config.text}
+          {t(config.textKey)}
         </span>
       )}
 
@@ -158,12 +149,13 @@ function checkSummaryStatus(summary: ReturnType<typeof summarizeCiChecks>): CiCh
 }
 
 function CheckRow({ check }: { check: CiCheck }) {
+  const { t } = useTranslation();
   const content = (
     <>
       <CheckStatusIcon status={check.status} />
       <span className={styles.checkName}>{check.name}</span>
       <span className={styles.checkStatus}>{ciCheckStatusLabel(check.status)}</span>
-      {check.url && <ExternalLink size={12} className={styles.checkExternalIcon} />}
+      {check.url && <Icon name="open-external" size={14} className={styles.checkExternalIcon} />}
     </>
   );
 
@@ -173,7 +165,7 @@ function CheckRow({ check }: { check: CiCheck }) {
         type="button"
         className={`${styles.checkRow} ${styles.checkRowLink}`}
         onClick={() => openUrl(check.url!)}
-        title={`Open ${check.name} check details`}
+        title={t("pr_banner_check_details", { name: check.name })}
       >
         {content}
       </button>
@@ -184,19 +176,18 @@ function CheckRow({ check }: { check: CiCheck }) {
 }
 
 function CheckStatusIcon({ status }: { status: CiCheck["status"] }) {
+  // The board's CI row: 12px glyphs beside the mono check names. Only a
+  // pass or a failure carries colour; running, skipped and cancelled stay dim.
   switch (status) {
     case "success":
-      return <Check size={16} className={styles.checkIconSuccess} aria-hidden="true" />;
+      return <Icon name="check" size={12} className={styles.checkIconSuccess} aria-hidden="true" />;
     case "failure":
-      return <Circle size={10} className={styles.checkIconFailure} aria-hidden="true" />;
+      return <Icon name="close" size={12} className={styles.checkIconFailure} aria-hidden="true" />;
     case "cancelled":
-      return <Circle size={10} className={styles.checkIconCancelled} aria-hidden="true" />;
+      return <Icon name="remove" size={12} className={styles.checkIconCancelled} aria-hidden="true" />;
     case "pending":
-      return <LoaderCircle size={14} className={styles.checkIconPending} aria-hidden="true" />;
+      return <Icon name="ci-running" size={12} className={styles.checkIconPending} aria-hidden="true" />;
     case "skipped":
-      // CircleSlash reads as "didn't run" at a glance; the
-      // checkIconSkipped class tints it neutral / muted so it doesn't
-      // pull attention away from real CI signal.
-      return <CircleSlash size={12} className={styles.checkIconSkipped} aria-hidden="true" />;
+      return <Icon name="ci-skipped" size={12} className={styles.checkIconSkipped} aria-hidden="true" />;
   }
 }

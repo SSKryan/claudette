@@ -1,9 +1,15 @@
-import { useState } from "react";
-import { Trans, useTranslation } from "react-i18next";
+import { useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { SafeTrans } from "../shared/SafeTrans";
 import { useAppStore } from "../../stores/useAppStore";
-import { deleteWorkspace } from "../../services/tauri";
+import { deleteWorkspace, loadDiffFiles } from "../../services/tauri";
+import { LoadingLabel } from "../ui";
+import { deletionLoss, type DeletionLoss } from "./deletionLoss";
 import { Modal } from "./Modal";
 import shared from "./shared.module.css";
+import styles from "./DeleteWorkspaceModal.module.css";
+
+type LossState = { status: "checking" } | { status: "ready"; loss: DeletionLoss } | { status: "unknown" };
 
 export function DeleteWorkspaceModal() {
   const { t } = useTranslation("modals");
@@ -15,6 +21,28 @@ export function DeleteWorkspaceModal() {
 
   const wsId = modalData.wsId as string;
   const wsName = modalData.wsName as string;
+  // Set for an active workspace: before deleting, show what it would lose
+  // (commits not on the base branch, uncommitted files).
+  const checkLoss = modalData.checkLoss === true;
+  const [lossState, setLossState] = useState<LossState>(
+    checkLoss ? { status: "checking" } : { status: "unknown" },
+  );
+
+  useEffect(() => {
+    if (!checkLoss) return;
+    let cancelled = false;
+    loadDiffFiles(wsId)
+      .then((result) => {
+        if (!cancelled) setLossState({ status: "ready", loss: deletionLoss(result) });
+      })
+      .catch(() => {
+        // Can't tell: the generic warning above still applies.
+        if (!cancelled) setLossState({ status: "unknown" });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [checkLoss, wsId]);
 
   const handleDelete = async () => {
     setLoading(true);
@@ -30,13 +58,19 @@ export function DeleteWorkspaceModal() {
   return (
     <Modal title={t("delete_workspace_title")} onClose={closeModal}>
       <div className={shared.warning}>
-        <Trans
+        <SafeTrans
           i18nKey="delete_workspace_warning"
           ns="modals"
           values={{ name: wsName }}
           components={{ strong: <strong /> }}
         />
       </div>
+      {lossState.status === "checking" && (
+        <div className={styles.loss}>
+          <LoadingLabel label={t("delete_workspace_checking")} />
+        </div>
+      )}
+      {lossState.status === "ready" && <LossSummary loss={lossState.loss} />}
       <div className={shared.actions}>
         <button className={shared.btn} onClick={closeModal}>
           {tCommon("cancel")}
@@ -50,5 +84,32 @@ export function DeleteWorkspaceModal() {
         </button>
       </div>
     </Modal>
+  );
+}
+
+function LossSummary({ loss }: { loss: DeletionLoss }) {
+  const { t } = useTranslation("modals");
+  if (loss.commits === 0 && loss.uncommittedFiles === 0) {
+    return <div className={styles.loss}>{t("delete_workspace_loss_none")}</div>;
+  }
+  return (
+    <ul className={`${styles.loss} ${styles.lossList}`} aria-label={t("delete_workspace_loss_label")}>
+      {loss.commits > 0 && (
+        <li>
+          <span className={styles.count}>{loss.commits}</span>
+          {loss.commits === 1
+            ? t("delete_workspace_loss_commits_singular")
+            : t("delete_workspace_loss_commits_plural")}
+        </li>
+      )}
+      {loss.uncommittedFiles > 0 && (
+        <li>
+          <span className={styles.count}>{loss.uncommittedFiles}</span>
+          {loss.uncommittedFiles === 1
+            ? t("delete_workspace_loss_files_singular")
+            : t("delete_workspace_loss_files_plural")}
+        </li>
+      )}
+    </ul>
   );
 }

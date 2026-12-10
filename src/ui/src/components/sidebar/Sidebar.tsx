@@ -1,6 +1,5 @@
-import { memo, useRef, useState, useMemo, useCallback, useEffect } from "react";
+import { memo, useRef, useState, useMemo, useCallback, useLayoutEffect } from "react";
 import { useTranslation } from "react-i18next";
-import type { TFunction } from "i18next";
 import { writeText as clipboardWriteText } from "@tauri-apps/plugin-clipboard-manager";
 import { useAppStore } from "../../stores/useAppStore";
 import { isAgentBusy } from "../../utils/agentStatus";
@@ -11,27 +10,21 @@ import {
   reorderWorkspaces,
   renameWorkspace,
   restoreWorkspace,
-  generateWorkspaceName,
   getRepoConfig,
-  connectRemote,
-  disconnectRemote,
-  removeRemoteConnection,
-  sendRemoteCommand,
-  pairWithServer,
   startLocalServer,
   openInEditor,
   openWorkspaceInTerminal,
   listChatSessions,
-  interruptPtyForeground,
 } from "../../services/tauri";
 import { createWorkspaceOrchestrated } from "../../hooks/useCreateWorkspace";
-import { Settings, Link, X, Share2, Plus, Globe, Archive, Trash2, CircleCheck, CircleAlert, CircleQuestionMark, Cog, Filter, LayoutDashboard, CircleDashed, CircleStop, ChevronRight, ChevronDown, ArrowDownAZ, FolderSearch, MessageSquare } from "lucide-react";
-import { resolveScmPrIcon } from "../shared/workspaceStatusIcon";
+import { Icon, LoadingLabel } from "../ui";
+import { SchedulerButton } from "./SchedulerButton";
+import { DocumentsButton } from "./DocumentsButton";
 import { RepoIcon } from "../shared/RepoIcon";
-import { WorkspaceEnvSpinner } from "./WorkspaceEnvSpinner";
-import { WorkspaceScmLinkIcon } from "./WorkspaceScmLinkIcon";
-import { extractRemoteWorkspace } from "./remoteWorkspaceResponse";
+import { useWorkspaceSleep } from "./useWorkspaceSleep";
 import { HelpMenu } from "./HelpMenu";
+import { WorkspaceViewMenu } from "./WorkspaceViewMenu";
+import { UsageFooterButton } from "./UsageFooterButton";
 import { UpdateBanner } from "../layout/UpdateBanner";
 import { ContextMenu, type ContextMenuItem } from "../shared/ContextMenu";
 import { useTabDragReorder } from "../../hooks/useTabDragReorder";
@@ -41,36 +34,48 @@ import { isMacHotkeyPlatform } from "../../hotkeys/platform";
 import type { HotkeyActionId } from "../../hotkeys/actions";
 import {
   isManualWorkspaceOrder,
-  orderRepoWorkspaces,
   workspaceOrderModeKey,
 } from "../../utils/workspaceOrdering";
 import {
-  buildStatusBuckets,
-  computeStatusVisibleWorkspaces,
+  baseBranchMap,
+  countHiddenSleeping,
   filterSidebarWorkspaces,
-  STATUS_BUCKET_ORDER,
+  isOnBaseBranch,
+  type SidebarWorkspaceFilter,
 } from "../../utils/sidebarJumpTargets";
+import { HiddenSleepingLine } from "./HiddenSleepingLine";
+import { useArchiveDeletesBranch } from "./useArchiveDeletesBranch";
+import {
+  computeSidebarView,
+  EMPTY_ACTIVITY,
+  isRepoFilterActive,
+  isWorkspaceDragEnabled,
+  parseSidebarActivityKey,
+  sidebarActivityKey,
+  viewNeedsActivity,
+} from "../../utils/sidebarView";
+import { SidebarGroupLabel } from "./SidebarGroupLabel";
 import {
   buildWorkspaceContextMenuItems,
-  type WorkspaceContextMenuLabels,
+  workspaceContextMenuLabels,
 } from "./workspaceContextMenu";
+import { RemoteSections } from "./RemoteSections";
+import { MyMachines } from "./MyMachines";
 import { JumpShortcutBadge } from "./JumpShortcutBadge";
+import { WorkspaceRow, type WorkspaceRowActions } from "./WorkspaceRow";
+import type { SidebarRowRenderer } from "./FactoryGroup";
+import { SidebarNodeRow, sidebarNodeKey } from "./SidebarNodeRow";
+import {
+  buildSidebarNodeGroups,
+  nodeGroupJumpWorkspaces,
+  sessionsNeedAttention,
+  topLevelWorkspaces,
+} from "./sidebarTree";
+import { RepoAttentionCount } from "./RepoAttentionCount";
 import type { ChatSession } from "../../types";
 import styles from "./Sidebar.module.css";
+import rowStyles from "./WorkspaceRow.module.css";
 
-function workspaceContextMenuLabels(t: TFunction<"sidebar">): WorkspaceContextMenuLabels {
-  return {
-    renameWorkspace: t("context_rename_workspace"),
-    markAsUnread: t("context_mark_as_unread"),
-    openInFileManager: t("context_open_in_file_manager"),
-    openInTerminal: t("context_open_in_terminal"),
-    copyWorkingDirectory: t("context_copy_working_directory"),
-    copyClaudeSessionId: t("context_copy_claude_session_id"),
-    archiveWorkspace: t("archive_workspace"),
-    restoreWorkspace: t("restore_workspace"),
-    deleteWorkspace: t("delete_workspace"),
-  };
-}
 
 function pickClaudeSessionId(
   sessions: readonly ChatSession[],
@@ -99,15 +104,21 @@ export const Sidebar = memo(function Sidebar() {
   const selectRepository = useAppStore((s) => s.selectRepository);
   const goToDashboard = useAppStore((s) => s.goToDashboard);
   const sidebarGroupBy = useAppStore((s) => s.sidebarGroupBy);
-  const setSidebarGroupBy = useAppStore((s) => s.setSidebarGroupBy);
+  const sidebarSortBy = useAppStore((s) => s.sidebarSortBy);
   const sidebarRepoFilter = useAppStore((s) => s.sidebarRepoFilter);
   const setSidebarRepoFilter = useAppStore((s) => s.setSidebarRepoFilter);
   const sidebarShowArchived = useAppStore((s) => s.sidebarShowArchived);
   const setSidebarShowArchived = useAppStore((s) => s.setSidebarShowArchived);
-  const sidebarShowTurnCount = useAppStore((s) => s.sidebarShowTurnCount);
-  const setSidebarShowTurnCount = useAppStore((s) => s.setSidebarShowTurnCount);
-  const selectedSessionIdByWorkspaceId = useAppStore((s) => s.selectedSessionIdByWorkspaceId);
-  const completedTurns = useAppStore((s) => s.completedTurns);
+  const sidebarHideSleeping = useAppStore((s) => s.sidebarHideSleeping);
+  const setSidebarHideSleeping = useAppStore((s) => s.setSidebarHideSleeping);
+  const sidebarHideBaseBranch = useAppStore((s) => s.sidebarHideBaseBranch);
+  const setSidebarHideBaseBranch = useAppStore((s) => s.setSidebarHideBaseBranch);
+  const defaultBranches = useAppStore((s) => s.defaultBranches);
+  // Agent state and last activity as one primitive, read only when the
+  // grouping or sort needs them, so streaming doesn't re-render the list.
+  const activityKey = useAppStore((s) =>
+    viewNeedsActivity(s.sidebarGroupBy, s.sidebarSortBy) ? sidebarActivityKey(s) : "",
+  );
   const repoCollapsed = useAppStore((s) => s.repoCollapsed);
   const toggleRepoCollapsed = useAppStore((s) => s.toggleRepoCollapsed);
   const statusGroupCollapsed = useAppStore((s) => s.statusGroupCollapsed);
@@ -118,11 +129,22 @@ export const Sidebar = memo(function Sidebar() {
   const removeWorkspace = useAppStore((s) => s.removeWorkspace);
   const markWorkspaceAsUnread = useAppStore((s) => s.markWorkspaceAsUnread);
   const addToast = useAppStore((s) => s.addToast);
-  const unreadCompletions = useAppStore((s) => s.unreadCompletions);
-  const sessionsByWorkspace = useAppStore((s) => s.sessionsByWorkspace);
+  const workspaceSleep = useWorkspaceSleep();
   const setSessionsForWorkspace = useAppStore((s) => s.setSessionsForWorkspace);
   const scmSummary = useAppStore((s) => s.scmSummary);
-  const workspaceEnvironment = useAppStore((s) => s.workspaceEnvironment);
+  const factories = useAppStore((s) => s.factories);
+  const tasksByFactory = useAppStore((s) => s.tasksByFactory);
+  const factoryExpanded = useAppStore((s) => s.factoryExpanded);
+  // Workspaces waiting on the user, as one primitive and only when it can
+  // move a factory between PR buckets (`bucketForNode`).
+  const attentionKey = useAppStore((s) =>
+    s.sidebarGroupBy === "pr" && s.factories.length > 0
+      ? Object.keys(s.sessionsByWorkspace)
+          .filter((id) => sessionsNeedAttention(s.sessionsByWorkspace[id]))
+          .sort()
+          .join("\n")
+      : "",
+  );
   const setRepositories = useAppStore((s) => s.setRepositories);
   const setWorkspaces = useAppStore((s) => s.setWorkspaces);
   const manualWorkspaceOrderByRepo = useAppStore(
@@ -138,24 +160,6 @@ export const Sidebar = memo(function Sidebar() {
   const isMac = isMacHotkeyPlatform();
   const { t } = useTranslation("sidebar");
 
-  // Filter dropdown state
-  const [filterMenuOpen, setFilterMenuOpen] = useState(false);
-  const filterDropdownRef = useRef<HTMLDivElement>(null);
-
-  // Close filter menu when clicking outside
-  useEffect(() => {
-    if (!filterMenuOpen) return;
-
-    const handleClickOutside = (e: MouseEvent) => {
-      if (filterDropdownRef.current && !filterDropdownRef.current.contains(e.target as Node)) {
-        setFilterMenuOpen(false);
-      }
-    };
-
-    document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, [filterMenuOpen]);
-
   // Pointer-based reorder state (HTML5 drag-and-drop doesn't work in WKWebView)
   const [draggedRepoId, setDraggedRepoId] = useState<string | null>(null);
   const [dropTargetIdx, setDropTargetIdx] = useState<number | null>(null);
@@ -163,8 +167,6 @@ export const Sidebar = memo(function Sidebar() {
   const dragStartPos = useRef<{ x: number; y: number; id: string; pointerId: number } | null>(null);
   const didDragRef = useRef(false);
   const DRAG_THRESHOLD = 5; // px before drag activates
-  const workspaceTerminalCommands = useAppStore((s) => s.workspaceTerminalCommands);
-  const showSidebarRunningCommands = useAppStore((s) => s.showSidebarRunningCommands);
   // Per-workspace expansion state for the running-commands list. Collapsed
   // by default — the row shows a "N running" summary; clicking expands the
   // list. State lives in the component (not the store) since this is pure
@@ -182,9 +184,6 @@ export const Sidebar = memo(function Sidebar() {
   }, []);
 
   const [renamingWsId, setRenamingWsId] = useState<string | null>(null);
-  const [renameValue, setRenameValue] = useState("");
-  const renameInputRef = useRef<HTMLInputElement>(null);
-  const renameCancelledRef = useRef(false);
 
   const archivingRef = useRef<Set<string>>(new Set());
   const restoringRef = useRef<Set<string>>(new Set());
@@ -220,17 +219,22 @@ export const Sidebar = memo(function Sidebar() {
     return [
       {
         label: t("context_discover_worktrees"),
-        icon: <FolderSearch size={14} />,
+        icon: <Icon name="find-repository" size={16} />,
         // Reuse the exact flow Repository Settings runs — the modal
         // scans for worktrees, shows a "none found" state, or lets the
         // user pick which to import. The modal is the feedback, so no
         // bespoke toast is needed here.
         onSelect: () => openModal("importWorktrees", { repoId }),
       },
+      {
+        label: t("create.menu", { ns: "factory" }),
+        icon: <Icon name="workflow" size={16} />,
+        onSelect: () => openModal("createFactory", { repoId }),
+      },
       { type: "separator" },
       {
-        label: "Sort Workspaces Automatically",
-        icon: <ArrowDownAZ size={14} />,
+        label: t("sort_workspaces_auto"),
+        icon: <Icon name="sort" size={16} />,
         disabled: !isManualWorkspaceOrder(manualWorkspaceOrderByRepo, repoId),
         onSelect: async () => {
           await deleteAppSetting(workspaceOrderModeKey(repoId));
@@ -269,73 +273,119 @@ export const Sidebar = memo(function Sidebar() {
       await createWorkspaceOrchestrated(repoId);
     } catch (e) {
       alert(
-        `Failed to create workspace: ${e instanceof Error ? e.message : String(e)}`,
+        t("create_workspace_failed", {
+          error: e instanceof Error ? e.message : String(e),
+        }),
       );
     }
-  }, []);
+  }, [t]);
 
-  const filteredWorkspaces = useMemo(
-    () => filterSidebarWorkspaces(workspaces, {
+  const sidebarFilter = useMemo<SidebarWorkspaceFilter>(
+    () => ({
       showArchived: sidebarShowArchived,
+      hideSleeping: sidebarHideSleeping,
       repoFilter: sidebarRepoFilter,
+      hideBaseBranch: sidebarHideBaseBranch,
+      baseBranchByRepo: baseBranchMap(repositories, defaultBranches),
     }),
-    [workspaces, sidebarShowArchived, sidebarRepoFilter]
+    [repositories, defaultBranches, sidebarShowArchived, sidebarHideSleeping, sidebarRepoFilter, sidebarHideBaseBranch],
   );
-
-  // Workspaces in the order the sidebar actually renders them. Repos default
-  // to the original auto-sort (SCM priority), and only switch to sort_order
-  // after the user manually drags a workspace in that repo.
-  const visuallyOrderedWorkspaces = useMemo(() => {
-    const localRepos = repositories.filter((r) => !r.remote_connection_id);
-    const repoIndex = new Map(localRepos.map((r, i) => [r.id, i]));
-    const out: typeof workspaces = [];
-    for (const repo of localRepos) {
-      const repoWs = orderRepoWorkspaces(
-        filteredWorkspaces.filter((ws) => ws.repository_id === repo.id),
-        scmSummary,
-        isManualWorkspaceOrder(manualWorkspaceOrderByRepo, repo.id),
-      );
-      out.push(...repoWs);
-    }
-    // Also include any workspaces whose repo isn't in `localRepos` (shouldn't
-    // happen because filteredWorkspaces already excludes remote, but defends
-    // against orphaned rows). Append in their existing relative order so the
-    // hook can still hit-test them if rendered.
-    for (const ws of filteredWorkspaces) {
-      if (!repoIndex.has(ws.repository_id) && !out.includes(ws)) out.push(ws);
-    }
-    return out;
-  }, [filteredWorkspaces, repositories, scmSummary, manualWorkspaceOrderByRepo]);
-
-  const statusBuckets = useMemo(
-    () => buildStatusBuckets(filteredWorkspaces, scmSummary),
-    [filteredWorkspaces, scmSummary],
+  const filteredWorkspaces = useMemo(
+    () => filterSidebarWorkspaces(workspaces, sidebarFilter),
+    [workspaces, sidebarFilter],
   );
+  const showSleeping = useCallback(() => setSidebarHideSleeping(false), [setSidebarHideSleeping]);
 
-  // Same list the status view paints — used both for rendering the
-  // hold-Cmd jump badges (positions 1..9) and for the keyboard handler
-  // that resolves Cmd+N to a workspace. Two consumers, one ordering, so
-  // the visible number and the jump target can never disagree.
-  const statusVisibleWorkspaces = useMemo(
+  // The groups and rows the sidebar paints, top to bottom, after the view
+  // menu's grouping and sort. The Cmd+N handler runs the same function
+  // (sidebarViewFromStore), so the visible badge and the jump target can
+  // never disagree.
+  const sidebarView = useMemo(
     () =>
-      computeStatusVisibleWorkspaces(
-        filteredWorkspaces,
+      computeSidebarView({
+        workspaces: filteredWorkspaces,
+        repositories,
+        repoFilter: sidebarRepoFilter,
+        groupBy: sidebarGroupBy,
+        sortBy: sidebarSortBy,
         scmSummary,
-        statusGroupCollapsed,
-      ),
-    [filteredWorkspaces, scmSummary, statusGroupCollapsed],
+        manualWorkspaceOrderByRepo,
+        activity: activityKey ? parseSidebarActivityKey(activityKey) : EMPTY_ACTIVITY,
+        groupCollapsed: statusGroupCollapsed,
+      }),
+    [
+      filteredWorkspaces,
+      repositories,
+      sidebarRepoFilter,
+      sidebarGroupBy,
+      sidebarSortBy,
+      scmSummary,
+      manualWorkspaceOrderByRepo,
+      activityKey,
+      statusGroupCollapsed,
+    ],
   );
+
+  // The view's groups as rows: each factory nested under its lead, and kept
+  // whole (in one group) when grouped by PR or agent state.
+  const nodeGroups = useMemo(() => {
+    const attention = new Set(attentionKey ? attentionKey.split("\n") : []);
+    return buildSidebarNodeGroups(sidebarView, sidebarGroupBy, {
+      factories,
+      tasksByFactory,
+      scmSummary,
+      needsAttention: (id) => attention.has(id),
+    });
+  }, [sidebarView, sidebarGroupBy, factories, tasksByFactory, scmSummary, attentionKey]);
+  const factoryLeadIds = useMemo(
+    () => new Set(factories.map((f) => f.lead_workspace_id)),
+    [factories],
+  );
+
+  // Rows drag only in manual order: a drop persists the displayed order,
+  // which under any other sort would overwrite the saved manual order.
+  const workspaceDragEnabled = isWorkspaceDragEnabled(sidebarGroupBy, sidebarSortBy);
+
+  // Workspaces in the order the sidebar renders them; the drag hook
+  // hit-tests and reorders against this list. A factory drags as one unit
+  // by its lead, so its workers never take part.
+  const visuallyOrderedWorkspaces = useMemo(
+    () => nodeGroups.flatMap((g) => topLevelWorkspaces(g.nodes)),
+    [nodeGroups],
+  );
+
+  // Repo drag hit-testing counts every local repo; the project filter may
+  // hide some, so drop indicators compare against these indexes.
+  const localRepoIndex = useMemo(
+    () =>
+      new Map(
+        repositories.filter((r) => !r.remote_connection_id).map((r, i) => [r.id, i] as const),
+      ),
+    [repositories],
+  );
+  const lastDisplayedRepo = sidebarView.displayedRepos[sidebarView.displayedRepos.length - 1];
+  const trailingDropIdx = lastDisplayedRepo
+    ? (localRepoIndex.get(lastDisplayedRepo.id) ?? -2) + 1
+    : null;
 
   // Index from workspace id → 1-based visible position (1..9 only). A row
   // outside the first 9 gets `undefined` and no badge.
-  const statusJumpNumberById = useMemo(() => {
+  // Workers inside a collapsed factory are skipped, as `Cmd+N` skips them.
+  const jumpNumberById = useMemo(() => {
     const map = new Map<string, number>();
-    const cap = Math.min(9, statusVisibleWorkspaces.length);
+    const rows = nodeGroupJumpWorkspaces(
+      nodeGroups,
+      sidebarGroupBy,
+      statusGroupCollapsed,
+      factoryExpanded,
+    );
+    const cap = Math.min(9, rows.length);
     for (let i = 0; i < cap; i++) {
-      map.set(statusVisibleWorkspaces[i].id, i + 1);
+      map.set(rows[i].id, i + 1);
     }
     return map;
-  }, [statusVisibleWorkspaces]);
+  }, [nodeGroups, sidebarGroupBy, statusGroupCollapsed, factoryExpanded]);
+  const jumpNumberFor = useCallback((id: string) => jumpNumberById.get(id), [jumpNumberById]);
 
   const handleArchive = useCallback(async (wsId: string) => {
     if (archivingRef.current.has(wsId)) return;
@@ -394,6 +444,8 @@ export const Sidebar = memo(function Sidebar() {
         }
       } catch (e) {
         console.error("Failed to archive workspace:", e);
+        // Say why (e.g. it leads an active factory), not just restore the row.
+        addToast(t("archive_workspace_failed", { error: String(e) }));
         if (snapshot) {
           updateWorkspace(wsId, snapshot);
           // Only restore selection if the user hasn't navigated elsewhere
@@ -406,7 +458,7 @@ export const Sidebar = memo(function Sidebar() {
     } finally {
       archivingRef.current.delete(wsId);
     }
-  }, [updateWorkspace, removeWorkspace, selectWorkspace, openModal]);
+  }, [updateWorkspace, removeWorkspace, selectWorkspace, openModal, addToast, t]);
 
   const handleRestore = useCallback(async (wsId: string) => {
     if (restoringRef.current.has(wsId)) return;
@@ -421,9 +473,9 @@ export const Sidebar = memo(function Sidebar() {
     }
   }, [updateWorkspace]);
 
-  const handleRenameSubmit = useCallback(async (wsId: string) => {
-    const trimmed = renameValue.trim();
-    const ws = workspaces.find((w) => w.id === wsId);
+  const handleRenameSubmit = useCallback(async (wsId: string, value: string) => {
+    const trimmed = value.trim();
+    const ws = useAppStore.getState().workspaces.find((w) => w.id === wsId);
     if (!trimmed || trimmed === ws?.name) {
       setRenamingWsId(null);
       return;
@@ -436,20 +488,29 @@ export const Sidebar = memo(function Sidebar() {
       addToast(t("rename_workspace_failed", { error: String(e) }));
     }
     setRenamingWsId(null);
-  }, [renameValue, workspaces, updateWorkspace, addToast, t]);
+  }, [updateWorkspace, addToast, t]);
 
+  const archiveDeletesBranch = useArchiveDeletesBranch(workspaceContextMenu !== null);
   const workspaceContextMenuItems = useMemo<ContextMenuItem[]>(() => {
     if (!workspaceContextMenu) return [];
     const ws = workspaces.find((w) => w.id === workspaceContextMenu.workspaceId);
     if (!ws) return [];
     return buildWorkspaceContextMenuItems(
-      { status: ws.status, worktreePath: ws.worktree_path, remote: false },
+      {
+        status: ws.status,
+        worktreePath: ws.worktree_path,
+        remote: false,
+        sleeping: ws.sleeping,
+        archiveDeletesBranch,
+      },
       workspaceContextMenuLabels(t),
       {
-        rename: () => {
-          setRenamingWsId(ws.id);
-          setRenameValue(ws.name);
-        },
+        // A factory lead's row shows the factory name, so there is no
+        // workspace name to edit in place.
+        rename: factoryLeadIds.has(ws.id) ? undefined : () => setRenamingWsId(ws.id),
+        renameDisabledReason: factoryLeadIds.has(ws.id)
+          ? t("context_rename_factory_lead_disabled")
+          : undefined,
         markAsUnread: () => {
           markWorkspaceAsUnread(ws.id);
           addToast(t("context_marked_as_unread"));
@@ -486,20 +547,24 @@ export const Sidebar = memo(function Sidebar() {
           await clipboardWriteText(claudeSessionId);
           addToast(t("context_copied_claude_session_id"));
         },
+        sleep: () => workspaceSleep.sleep(ws.id),
+        wake: () => workspaceSleep.wake(ws.id),
         archive: ws.status === "Active" ? () => handleArchive(ws.id) : undefined,
         restore: ws.status === "Archived" ? () => handleRestore(ws.id) : undefined,
-        delete:
-          ws.status === "Archived"
-            ? () =>
-                openModal("deleteWorkspace", {
-                  wsId: ws.id,
-                  wsName: ws.name,
-                })
-            : undefined,
+        // Archived rows and active rows both offer Delete; an active one
+        // asks the modal to show what deleting it would lose first.
+        delete: () =>
+          openModal("deleteWorkspace", {
+            wsId: ws.id,
+            wsName: ws.name,
+            checkLoss: ws.status === "Active" && ws.worktree_path !== null,
+          }),
       },
     );
   }, [
     addToast,
+    archiveDeletesBranch,
+    factoryLeadIds,
     handleArchive,
     handleRestore,
     markWorkspaceAsUnread,
@@ -507,6 +572,7 @@ export const Sidebar = memo(function Sidebar() {
     setSessionsForWorkspace,
     t,
     workspaceContextMenu,
+    workspaceSleep,
     workspaces,
   ]);
 
@@ -582,314 +648,103 @@ export const Sidebar = memo(function Sidebar() {
         return w;
       });
       setWorkspaces(optimistic);
-      markWorkspaceOrderManual(moved.repository_id);
-      void reorderWorkspaces(moved.repository_id, repoIds).catch((err) =>
+      markWorkspaceOrderManual(moved.repository_id);      void reorderWorkspaces(moved.repository_id, repoIds).catch((err) =>
         console.error("[Sidebar] Failed to persist workspace order:", err),
       );
     },
   });
 
-  const renderWorkspace = (
-    ws: typeof workspaces[number],
-    dragEnabled: boolean,
-    jumpNumber?: number,
-  ) => {
-    const jumpActionId =
-      jumpNumber && jumpNumber >= 1 && jumpNumber <= 9
-        ? (`global.jump-to-project-${jumpNumber}` as HotkeyActionId)
-        : null;
-    const jumpLabelText = jumpActionId
-      ? t("jump_to_workspace", { number: jumpNumber }) ?? ""
-      : "";
-    // Only advertise the jump in the tooltip when the shortcut is actually
-    // bound — otherwise the row would claim a hotkey the user no longer
-    // has, and the badge would be missing to corroborate the lie.
-    const jumpTooltip = jumpActionId && jumpLabelText
-      ? tooltipForBoundHotkey(jumpLabelText, jumpActionId, keybindings, isMac)
-      : undefined;
-    const dragHandlers = dragEnabled ? workspaceDrag.getTabHandlers(ws) : null;
-    const isDragging = dragEnabled && workspaceDrag.draggingId === ws.id;
-    const dropBefore =
-      dragEnabled &&
-      workspaceDrag.dropTarget?.id === ws.id &&
-      workspaceDrag.dropTarget.placement === "before";
-    const dropAfter =
-      dragEnabled &&
-      workspaceDrag.dropTarget?.id === ws.id &&
-      workspaceDrag.dropTarget.placement === "after";
-    const wsSessions = sessionsByWorkspace[ws.id] ?? [];
-    const hasPlan = wsSessions.some((s) => s.needs_attention && s.attention_kind === "Plan");
-    const hasQuestion = wsSessions.some((s) => s.needs_attention && s.attention_kind !== "Plan");
-    const badge: "ask" | "plan" | "done" | null =
-      hasQuestion ? "ask" :
-      hasPlan ? "plan" :
-      unreadCompletions.has(ws.id) && !isAgentBusy(ws.agent_status) ? "done" :
-      null;
+  // Rows are memoized and get the same `rowActions` object every render,
+  // so a store change in one workspace re-renders only that row. The
+  // actions read the latest handlers, drag hook and row order through a
+  // ref refreshed after each render, so the object itself never changes.
+  const rowDepsRef = useRef({
+    selectWorkspace,
+    handleRenameSubmit,
+    toggleCommandsExpanded,
+    handleArchive,
+    handleRestore,
+    openModal,
+    workspaceDrag,
+    visuallyOrderedWorkspaces,
+  });
+  useLayoutEffect(() => {
+    rowDepsRef.current = {
+      selectWorkspace,
+      handleRenameSubmit,
+      toggleCommandsExpanded,
+      handleArchive,
+      handleRestore,
+      openModal,
+      workspaceDrag,
+      visuallyOrderedWorkspaces,
+    };
+  });
+
+  const [rowActions] = useState<WorkspaceRowActions>(() => ({
+    onClick: (wsId, dragEnabled) => {
+      const deps = rowDepsRef.current;
+      if (dragEnabled && deps.workspaceDrag.justEnded()) return;
+      deps.selectWorkspace(wsId);
+    },
+    onContextMenu: (wsId, x, y) => {
+      setRepoContextMenu(null);
+      setWorkspaceContextMenu({ workspaceId: wsId, x, y });
+    },
+    onPointer: (phase, wsId, ev) => {
+      const deps = rowDepsRef.current;
+      const ws = deps.visuallyOrderedWorkspaces.find((w) => w.id === wsId);
+      if (!ws) return;
+      const handlers = deps.workspaceDrag.getTabHandlers(ws);
+      if (phase === "down") handlers.onPointerDown(ev);
+      else if (phase === "move") handlers.onPointerMove(ev);
+      else if (phase === "up") handlers.onPointerUp(ev);
+      else handlers.onPointerCancel(ev);
+    },
+    onStartRename: (wsId) => setRenamingWsId(wsId),
+    onRenameSubmit: (wsId, value) => {
+      void rowDepsRef.current.handleRenameSubmit(wsId, value);
+    },
+    onRenameCancel: () => setRenamingWsId(null),
+    onToggleCommands: (...args) => rowDepsRef.current.toggleCommandsExpanded(...args),
+    onArchive: (wsId) => {
+      void rowDepsRef.current.handleArchive(wsId);
+    },
+    onRestore: (wsId) => {
+      void rowDepsRef.current.handleRestore(wsId);
+    },
+    onDelete: (wsId, wsName) =>
+      rowDepsRef.current.openModal("deleteWorkspace", { wsId, wsName }),
+  }));
+
+  const renderWorkspace: SidebarRowRenderer = (ws, { dragEnabled, jumpNumber, lead, child }) => {
+    const dropTarget = dragEnabled ? workspaceDrag.dropTarget : null;
     return (
-      <div
+      <WorkspaceRow
         key={ws.id}
-        data-sidebar-workspace-id={dragEnabled ? ws.id : undefined}
-        data-drop-before={dropBefore || undefined}
-        data-drop-after={dropAfter || undefined}
-        data-tooltip={jumpTooltip}
-        data-tooltip-placement="bottom"
-        className={`${styles.wsItem} ${selectedWorkspaceId === ws.id ? styles.wsSelected : ""} ${badge ? styles.wsUnread : ""} ${isDragging ? styles.wsDragging : ""}`}
-        onClick={() => {
-          if (dragEnabled && workspaceDrag.justEnded()) return;
-          selectWorkspace(ws.id);
-        }}
-        onContextMenu={(e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          setRepoContextMenu(null);
-          setWorkspaceContextMenu({
-            workspaceId: ws.id,
-            x: e.clientX,
-            y: e.clientY,
-          });
-        }}
-        onPointerDown={dragHandlers?.onPointerDown}
-        onPointerMove={dragHandlers?.onPointerMove}
-        onPointerUp={dragHandlers?.onPointerUp}
-        onPointerCancel={dragHandlers?.onPointerCancel}
-      >
-        {badge === "done" ? (
-          <span className={styles.badgeDone} title={t("status_badge_completed_title")} aria-label={t("status_badge_completed_aria")} role="img">
-            <CircleCheck size={14} />
-          </span>
-        ) : badge === "plan" ? (
-          <span className={styles.badgePlan} title={t("status_badge_plan_title")} aria-label={t("status_badge_plan_aria")} role="img">
-            <CircleAlert size={14} />
-          </span>
-        ) : badge === "ask" ? (
-          <span className={styles.badgeAsk} title={t("status_badge_ask_title")} aria-label={t("status_badge_ask_aria")} role="img">
-            <CircleQuestionMark size={14} />
-          </span>
-        ) : workspaceEnvironment[ws.id]?.status === "preparing"
-            && workspaceEnvironment[ws.id]?.started_at != null
-            && ws.agent_status !== "Running"
-            && ws.agent_status !== "Compacting" ? (
-          // Env-provider resolution priority: shown when this workspace
-          // is currently in `preparing`, has a concrete `started_at`
-          // (i.e. a `workspace_env_progress` event has actually fired
-          // for it), AND the agent isn't already running. Without the
-          // `started_at` gate the cascade enters this branch in the
-          // window between `selectWorkspace` flipping status to
-          // `"preparing"` and the first progress event landing —
-          // `WorkspaceEnvSpinner` returns `null` in that window, so
-          // the row's icon slot collapses to nothing and the workspace
-          // briefly renders without any leading icon. Falling through
-          // to the next branch keeps the normal idle/stopped icon
-          // visible during the transition. Sidebar listens to
-          // `workspace_env_progress` events globally so we still light
-          // up here when a different workspace is selected — covers
-          // PTY spawns / new chat sessions in background workspaces.
-          <WorkspaceEnvSpinner workspaceId={ws.id} />
-        ) : ws.agent_status === "Running" || ws.agent_status === "Compacting" ? (
-          <span
-            className={styles.statusSpinner}
-            aria-hidden="true"
-            title={ws.agent_status === "Compacting" ? t("status_compacting") : t("status_running")}
-          >
-            <span className={styles.statusSpinnerRing} />
-          </span>
-        ) : (() => {
-          if (ws.status === "Archived") {
-            return (
-              <span className={styles.statusIcon} title={t("status_archived_title")}>
-                <Archive size={14} style={{ color: "var(--text-dim)" }} />
-              </span>
-            );
-          }
-          const prIcon = resolveScmPrIcon(scmSummary[ws.id]);
-          if (prIcon) {
-            return (
-              <span className={styles.statusIcon} title={prIcon.title}>
-                <prIcon.Icon size={14} style={{ color: prIcon.color }} />
-              </span>
-            );
-          }
-          return ws.agent_status === "Stopped" ? (
-            <span className={styles.statusIcon} title={t("status_stopped")}>
-              <CircleStop size={14} style={{ color: "var(--status-stopped)" }} />
-            </span>
-          ) : (
-            <span className={styles.statusIcon} title={t("status_idle")}>
-              <CircleDashed size={14} style={{ color: "var(--text-dim)" }} />
-            </span>
-          );
-        })()}
-        <div className={styles.wsInfo}>
-          {renamingWsId === ws.id ? (
-            <input
-              ref={renameInputRef}
-              className={styles.wsNameInput}
-              value={renameValue}
-              onChange={(e) => setRenameValue(e.target.value)}
-              onBlur={() => {
-                if (renameCancelledRef.current) {
-                  renameCancelledRef.current = false;
-                  return;
-                }
-                handleRenameSubmit(ws.id);
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") handleRenameSubmit(ws.id);
-                if (e.key === "Escape") {
-                  renameCancelledRef.current = true;
-                  setRenamingWsId(null);
-                }
-              }}
-              autoFocus
-              onClick={(e) => e.stopPropagation()}
-              onMouseDown={(e) => e.stopPropagation()}
-              aria-label={t("rename_workspace_aria")}
-            />
-          ) : (
-            <span
-              className={styles.wsName}
-              onDoubleClick={(e) => {
-                e.stopPropagation();
-                setRenamingWsId(ws.id);
-                setRenameValue(ws.name);
-              }}
-            >
-              {ws.name}
-            </span>
-          )}
-          <span className={styles.wsBranch}>{ws.branch_name}</span>
-          {(() => {
-            if (!showSidebarRunningCommands) return null;
-            const wsCommands = workspaceTerminalCommands[ws.id];
-            if (!wsCommands) return null;
-            const entries = Object.entries(wsCommands);
-            if (entries.length === 0) return null;
-
-            const truncateCommand = (cmd: string, maxLen: number) => {
-              if (cmd.length <= maxLen) return cmd;
-              return cmd.slice(0, maxLen - 3) + "...";
-            };
-
-            const expanded = expandedCommandWorkspaces.has(ws.id);
-            const count = entries.length;
-            const listId = `running-commands-${ws.id}`;
-
-            return (
-              <>
-                <button
-                  type="button"
-                  className={styles.terminalCommandSummary}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    toggleCommandsExpanded(ws.id);
-                  }}
-                  title={expanded ? t("command_collapse") : t("command_expand")}
-                  aria-expanded={expanded}
-                  aria-controls={listId}
-                >
-                  <span className={styles.iconWrap} aria-label={t("command_running")}>
-                    <Cog size={12} className={styles.runningIcon} />
-                  </span>
-                  <span className={styles.commandText}>
-                    {t("command_count_running", { count })}
-                  </span>
-                  {expanded ? (
-                    <ChevronDown size={10} className={styles.commandChevron} />
-                  ) : (
-                    <ChevronRight size={10} className={styles.commandChevron} />
-                  )}
-                </button>
-                {expanded && (
-                  <div id={listId} role="group" aria-label={t("command_running_commands")}>
-                    {entries.map(([ptyId, command]) => (
-                      <div key={ptyId} className={styles.terminalCommandItem}>
-                        <span className={styles.commandText} title={command ?? ""}>
-                          {truncateCommand(command ?? t("command_running_placeholder"), 40)}
-                        </span>
-                        <button
-                          type="button"
-                          className={styles.commandStopBtn}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void interruptPtyForeground(Number(ptyId)).catch((err) =>
-                              console.error("[Sidebar] Failed to interrupt PTY command:", err),
-                            );
-                          }}
-                          title={t("command_stop")}
-                          aria-label={t("command_stop")}
-                        >
-                          <X size={10} />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </>
-            );
-          })()}
-        </div>
-        {(() => {
-          if (!sidebarShowTurnCount) return null;
-          const sessionId = selectedSessionIdByWorkspaceId[ws.id];
-          if (!sessionId) return null;
-          const turnCount = completedTurns[sessionId]?.length ?? 0;
-          if (turnCount === 0) return null;
-          return (
-            <span
-              className={styles.turnCountBadge}
-              title={t("turn_count_title", { count: turnCount })}
-              aria-label={t("turn_count_aria", { count: turnCount })}
-            >
-              <MessageSquare size={10} aria-hidden="true" />
-              <span className={styles.turnCountNumber}>{turnCount}</span>
-            </span>
-          );
-        })()}
-        <WorkspaceScmLinkIcon workspaceId={ws.id} />
-        <div className={styles.wsActions}>
-          {ws.status === "Active" ? (
-            <button
-              className={styles.iconBtn}
-              onClick={(e) => {
-                e.stopPropagation();
-                handleArchive(ws.id);
-              }}
-              title={t("archive_workspace")}
-            >
-              <Archive size={12} />
-            </button>
-          ) : (
-            <>
-              <button
-                className={styles.iconBtn}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  handleRestore(ws.id);
-                }}
-                title={t("restore_workspace")}
-              >
-                ↺
-              </button>
-              <button
-                className={`${styles.iconBtn} ${styles.iconBtnDanger}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  openModal("deleteWorkspace", {
-                    wsId: ws.id,
-                    wsName: ws.name,
-                  });
-                }}
-                title={t("delete_workspace")}
-              >
-                <Trash2 size={12} />
-              </button>
-            </>
-          )}
-        </div>
-        {jumpNumber && <JumpShortcutBadge number={jumpNumber} />}
-      </div>
+        workspaceId={ws.id}
+        selected={selectedWorkspaceId === ws.id}
+        dragEnabled={dragEnabled}
+        jumpNumber={jumpNumber}
+        isDragging={dragEnabled && workspaceDrag.draggingId === ws.id}
+        dropPlacement={dropTarget?.id === ws.id ? dropTarget.placement : null}
+        renaming={renamingWsId === ws.id}
+        commandsExpanded={expandedCommandWorkspaces.has(ws.id)}
+        actions={rowActions}
+        lead={lead}
+        child={child}
+      />
     );
   };
+  const renderNode = (node: (typeof nodeGroups)[number]["nodes"][number], dragEnabled: boolean) => (
+    <SidebarNodeRow
+      key={sidebarNodeKey(node)}
+      node={node}
+      renderRow={renderWorkspace}
+      dragEnabled={dragEnabled}
+      jumpNumberFor={jumpNumberFor}
+    />
+  );
 
   return (
     <div className={styles.sidebar}>
@@ -902,89 +757,26 @@ export const Sidebar = memo(function Sidebar() {
             title={t("back_to_dashboard")}
             aria-label={t("back_to_dashboard")}
           >
-            <LayoutDashboard size={12} />
+            <Icon name="dashboard" size={14} />
           </button>
-          <div className={styles.filterDropdown} ref={filterDropdownRef}>
-            <button
-              className={styles.filterToggle}
-              onClick={() => setFilterMenuOpen((open) => !open)}
-              title={t("filter_workspaces")}
-              aria-label={t("filter_workspaces")}
-              aria-haspopup="dialog"
-              aria-expanded={filterMenuOpen}
-              aria-controls="workspace-filter-menu"
-            >
-              <Filter size={12} />
-            </button>
-          {filterMenuOpen && (
-            <div className={styles.filterMenu} id="workspace-filter-menu" role="dialog" aria-label={t("workspace_filters_aria")}>
-              <label className={styles.filterRow}>
-                <span className={styles.filterLabel}>{t("filter_group_by")}</span>
-                <select
-                  className={styles.filterSelect}
-                  value={sidebarGroupBy}
-                  onChange={(e) => setSidebarGroupBy(e.target.value as "status" | "repo")}
-                >
-                  <option value="status">{t("filter_group_by_status")}</option>
-                  <option value="repo">{t("filter_group_by_repo")}</option>
-                </select>
-              </label>
-              <label className={styles.filterRow}>
-                <span className={styles.filterLabel}>{t("filter_repo_label")}</span>
-                <select
-                  className={styles.filterSelect}
-                  value={sidebarRepoFilter}
-                  onChange={(e) => setSidebarRepoFilter(e.target.value)}
-                >
-                  <option value="all">{t("filter_all_repos")}</option>
-                  {repositories
-                    .filter((r) => !r.remote_connection_id)
-                    .map((r) => (
-                      <option key={r.id} value={r.id}>
-                        {r.name}
-                      </option>
-                    ))}
-                </select>
-              </label>
-              <label className={`${styles.filterRow} ${styles.filterCheckboxRow}`}>
-                <input
-                  type="checkbox"
-                  checked={sidebarShowArchived}
-                  onChange={(e) => setSidebarShowArchived(e.target.checked)}
-                />
-                <span className={styles.filterLabel}>{t("filter_show_archived")}</span>
-              </label>
-              <label className={`${styles.filterRow} ${styles.filterCheckboxRow}`}>
-                <input
-                  type="checkbox"
-                  checked={sidebarShowTurnCount}
-                  onChange={(e) => setSidebarShowTurnCount(e.target.checked)}
-                />
-                <span className={styles.filterLabel}>{t("filter_show_turn_count")}</span>
-              </label>
-            </div>
-          )}
-          </div>
+          <SchedulerButton />
+          <DocumentsButton />
+          <WorkspaceViewMenu />
         </div>
       </div>
 
       <div className={styles.list}>
-        {sidebarGroupBy === "status" && STATUS_BUCKET_ORDER.map((key) => {
-          const bucketWorkspaces = statusBuckets.get(key) ?? [];
-          if (bucketWorkspaces.length === 0) return null;
-          const groupKey = `status:${key}`;
+        {sidebarGroupBy !== "project" && nodeGroups.map(({ group, nodes, workspaces: bucketWorkspaces }) => {
+          if (group.kind === "none") {
+            return (
+              <div key={group.key} className={styles.statusGroup}>
+                {nodes.map((node) => renderNode(node, false))}
+              </div>
+            );
+          }
+          const groupKey = group.key;
           const collapsed = statusGroupCollapsed[groupKey];
           const runningCount = bucketWorkspaces.filter((ws) => isAgentBusy(ws.agent_status)).length;
-          let label: string;
-          switch (key) {
-            case "merged": label = t("status_merged"); break;
-            case "in-review": label = t("status_in_review"); break;
-            case "draft": label = t("status_draft"); break;
-            case "in-progress": label = t("status_in_progress"); break;
-            case "closed": label = t("status_closed"); break;
-            case "archived": label = t("status_archived"); break;
-            default: label = key;
-          }
           return (
             <div key={groupKey} className={styles.statusGroup}>
               <div
@@ -993,21 +785,30 @@ export const Sidebar = memo(function Sidebar() {
               >
                 <span className={styles.chevron}>{collapsed ? "›" : "⌄"}</span>
                 <span className={styles.repoName}>
-                  {label}
+                  <SidebarGroupLabel group={group} />
                   {runningCount > 0 && (
-                    <span className={styles.runningBadge}>{runningCount}</span>
+                    <span
+                      className={styles.runningBadge}
+                      title={t("repo_running_count", { count: runningCount })}
+                    >
+                      {runningCount}
+                    </span>
                   )}
                   <span className={styles.statusGroupCount}>{bucketWorkspaces.length}</span>
                 </span>
               </div>
-              {!collapsed && bucketWorkspaces.map((ws) =>
-                renderWorkspace(ws, false, statusJumpNumberById.get(ws.id)),
-              )}
+              {!collapsed && nodes.map((node) => renderNode(node, false))}
             </div>
           );
         })}
+        {sidebarGroupBy !== "project" && filteredWorkspaces.length > 0 && (
+          <HiddenSleepingLine
+            count={countHiddenSleeping(workspaces, sidebarFilter)}
+            onShow={showSleeping}
+          />
+        )}
 
-        {sidebarGroupBy === "status" && filteredWorkspaces.length === 0 && (() => {
+        {sidebarGroupBy !== "project" && filteredWorkspaces.length === 0 && (() => {
           const localRepos = repositories.filter((r) => !r.remote_connection_id);
           const hasHiddenArchived =
             !sidebarShowArchived &&
@@ -1015,12 +816,22 @@ export const Sidebar = memo(function Sidebar() {
               (ws) =>
                 !ws.remote_connection_id &&
                 ws.status === "Archived" &&
-                (sidebarRepoFilter === "all" || ws.repository_id === sidebarRepoFilter)
+                (sidebarRepoFilter === "all" || sidebarRepoFilter.includes(ws.repository_id))
             );
-          const repoFilterActive = sidebarRepoFilter !== "all";
+          const hasHiddenSleeping =
+            sidebarHideSleeping &&
+            workspaces.some((ws) => !ws.remote_connection_id && ws.sleeping);
+          const baseBranchByRepo = baseBranchMap(repositories, defaultBranches);
+          const hasHiddenBaseBranch =
+            sidebarHideBaseBranch &&
+            workspaces.some((ws) => {
+              const base = baseBranchByRepo.get(ws.repository_id);
+              return !ws.remote_connection_id && !!base && isOnBaseBranch(ws.branch_name, base);
+            });
+          const repoFilterActive = isRepoFilterActive(sidebarRepoFilter);
           const hasNoWorkspaces = !workspaces.some((ws) => !ws.remote_connection_id);
           const targetRepo = repoFilterActive
-            ? localRepos.find((r) => r.id === sidebarRepoFilter && r.path_valid)
+            ? localRepos.find((r) => sidebarRepoFilter.includes(r.id) && r.path_valid)
             : localRepos.find((r) => r.path_valid);
 
           let message: string;
@@ -1050,6 +861,22 @@ export const Sidebar = memo(function Sidebar() {
                     {t("filter_show_archived")}
                   </button>
                 )}
+                {hasHiddenSleeping && (
+                  <button
+                    className={styles.emptyStateAction}
+                    onClick={() => setSidebarHideSleeping(false)}
+                  >
+                    {t("filter_show_sleeping")}
+                  </button>
+                )}
+                {hasHiddenBaseBranch && (
+                  <button
+                    className={styles.emptyStateAction}
+                    onClick={() => setSidebarHideBaseBranch(false)}
+                  >
+                    {t("filter_show_base_branch")}
+                  </button>
+                )}
                 {repoFilterActive && (
                   <button
                     className={styles.emptyStateAction}
@@ -1071,16 +898,14 @@ export const Sidebar = memo(function Sidebar() {
           );
         })()}
 
-        {sidebarGroupBy === "repo" && repositories
-          .filter((r) => !r.remote_connection_id)
-          .filter((r) => sidebarRepoFilter === "all" || r.id === sidebarRepoFilter)
+        {sidebarGroupBy === "project" && sidebarView.displayedRepos
           .map((repo, repoIdx) => {
           const collapsed = repoCollapsed[repo.id];
-          const repoWorkspaces = orderRepoWorkspaces(
-            filteredWorkspaces.filter((ws) => ws.repository_id === repo.id),
-            scmSummary,
-            isManualWorkspaceOrder(manualWorkspaceOrderByRepo, repo.id),
-          );
+          const repoGroup = nodeGroups[repoIdx];
+          const repoWorkspaces = repoGroup?.workspaces ?? [];
+          // Repo drag targets index every local repo, including ones the
+          // project filter hides; repoIdx counts only the displayed ones.
+          const dropIdx = localRepoIndex.get(repo.id) ?? repoIdx;
           const runningCount = repoWorkspaces.filter(
             (ws) => isAgentBusy(ws.agent_status)
           ).length;
@@ -1107,7 +932,7 @@ export const Sidebar = memo(function Sidebar() {
                 if (el) repoGroupRefs.current.set(repo.id, el);
                 else repoGroupRefs.current.delete(repo.id);
               }}
-              className={`${styles.repoGroup} ${draggedRepoId === repo.id ? styles.dragging : ""} ${dropTargetIdx === repoIdx && draggedRepoId && draggedRepoId !== repo.id ? styles.dropTarget : ""}`}
+              className={`${styles.repoGroup} ${draggedRepoId === repo.id ? styles.dragging : ""} ${dropTargetIdx === dropIdx && draggedRepoId && draggedRepoId !== repo.id ? styles.dropTarget : ""}`}
               onPointerDown={(e) => {
                 if (e.button !== 0) return;
                 // Don't initiate drag from interactive elements (buttons, links).
@@ -1194,7 +1019,7 @@ export const Sidebar = memo(function Sidebar() {
                 }
               }}
             >
-              {draggedRepoId && dropTargetIdx === repoIdx && draggedRepoId !== repo.id && (
+              {draggedRepoId && dropTargetIdx === dropIdx && draggedRepoId !== repo.id && (
                 <div className={styles.dropIndicator} />
               )}
               <div
@@ -1246,8 +1071,14 @@ export const Sidebar = memo(function Sidebar() {
                   {repo.icon && <RepoIcon icon={repo.icon} className={styles.repoIcon} />}
                   <span className={styles.repoTitle}>{repo.name}</span>
                   {runningCount > 0 && (
-                    <span className={styles.runningBadge}>{runningCount}</span>
+                    <span
+                      className={styles.runningBadge}
+                      title={t("repo_running_count", { count: runningCount })}
+                    >
+                      {runningCount}
+                    </span>
                   )}
+                  <RepoAttentionCount repositoryId={repo.id} />
                 </span>
                 {!repo.path_valid && (
                   <span className={styles.invalidBadge}>!</span>
@@ -1272,7 +1103,7 @@ export const Sidebar = memo(function Sidebar() {
                       }}
                       title={t("settings")}
                     >
-                      <Settings size={12} />
+                      <Icon name="settings" size={14} />
                     </button>
                   </>
                 ) : (
@@ -1288,7 +1119,7 @@ export const Sidebar = memo(function Sidebar() {
                       }}
                       title={t("relink")}
                     >
-                      <Link size={12} />
+                      <Icon name="link" size={14} />
                     </button>
                     <button
                       className={styles.iconBtn}
@@ -1301,7 +1132,7 @@ export const Sidebar = memo(function Sidebar() {
                       }}
                       title={t("remove")}
                     >
-                      <X size={12} />
+                      <Icon name="close" size={14} />
                     </button>
                   </>
                 )}
@@ -1310,28 +1141,34 @@ export const Sidebar = memo(function Sidebar() {
                 )}
               </div>
 
-              {!collapsed && repoWorkspaces.map((ws) => renderWorkspace(ws, true))}
+              {!collapsed && repoGroup?.nodes.map((node) => renderNode(node, workspaceDragEnabled))}
               {/* Show loading workspace while creating */}
               {!collapsed && creatingWorkspace && creatingWorkspace.repoId === repo.id && (
                 <div className={`${styles.wsItem} ${styles.wsItemLoading}`}>
-                  <span className={styles.statusSpinner} aria-hidden="true">
-                    <span className={styles.statusSpinnerRing} />
-                  </span>
+                  <span className={rowStyles.glyph} aria-hidden="true" />
                   <div className={styles.wsInfo}>
-                    <span className={`${styles.wsName} ${styles.wsNamePlaceholder}`}>
-                      {t("creating_workspace")}
-                    </span>
+                    <LoadingLabel
+                      label={t("creating_workspace")}
+                      className={`${styles.wsName} ${styles.wsNamePlaceholder}`}
+                    />
                   </div>
                 </div>
+              )}
+              {!collapsed && (
+                <HiddenSleepingLine
+                  count={countHiddenSleeping(workspaces, sidebarFilter, repo.id)}
+                  onShow={showSleeping}
+                />
               )}
             </div>
           );
         })}
-        {sidebarGroupBy === "repo" && draggedRepoId && dropTargetIdx === repositories.filter((r) => !r.remote_connection_id).length && (
+        {sidebarGroupBy === "project" && draggedRepoId && dropTargetIdx !== null && dropTargetIdx === trailingDropIdx && (
           <div className={styles.dropIndicator} />
         )}
 
         <RemoteSections />
+        <MyMachines />
       </div>
 
       <UpdateBanner />
@@ -1342,16 +1179,17 @@ export const Sidebar = memo(function Sidebar() {
           onClick={() => openModal("addRepo")}
           title={t("add_repository")}
         >
-          <Plus size={16} />
+          <Icon name="add" size={16} />
         </button>
         <button
           className={styles.footerBtn}
           onClick={() => openModal("addRemote")}
           title={t("add_remote")}
         >
-          <Globe size={16} />
+          <Icon name="web" size={16} />
         </button>
         <ShareButton openModal={openModal} />
+        <UsageFooterButton className={styles.footerBtn} />
         <HelpMenu
           buttonClassName={styles.footerBtn}
           triggerLabel={t("help_menu_trigger")}
@@ -1362,7 +1200,7 @@ export const Sidebar = memo(function Sidebar() {
           {...tooltipAttributes(t("settings"), "global.open-settings", keybindings, isMac)}
           aria-label={t("settings")}
         >
-          <Settings size={16} />
+          <Icon name="settings" size={16} />
         </button>
       </div>
       {workspaceDrag.dragGhost && workspaceDrag.draggingId !== null && (
@@ -1390,399 +1228,6 @@ export const Sidebar = memo(function Sidebar() {
   );
 });
 
-export function RemoteSections() {
-  const { t } = useTranslation("sidebar");
-  const discoveredServers = useAppStore((s) => s.discoveredServers);
-  const remoteConnections = useAppStore((s) => s.remoteConnections);
-  const activeRemoteIds = useAppStore((s) => s.activeRemoteIds);
-  const addRemote = useAppStore((s) => s.addRemoteConnection);
-  const addActiveId = useAppStore((s) => s.addActiveRemoteId);
-  const removeActiveId = useAppStore((s) => s.removeActiveRemoteId);
-  const removeRemote = useAppStore((s) => s.removeRemoteConnection);
-  const mergeRemoteData = useAppStore((s) => s.mergeRemoteData);
-  const clearRemoteData = useAppStore((s) => s.clearRemoteData);
-  const unpaired = discoveredServers.filter((s) => !s.is_paired);
-  const [connectingIds, setConnectingIds] = useState<Set<string>>(new Set());
-  const [connectError, setConnectError] = useState<string | null>(null);
-
-  const handleConnect = async (id: string) => {
-    setConnectError(null);
-    setConnectingIds((prev) => new Set(prev).add(id));
-    try {
-      const data = await connectRemote(id);
-      addActiveId(id);
-      if (data) {
-        mergeRemoteData(id, data);
-      }
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      setConnectError(msg);
-      console.error("Failed to connect:", e);
-    } finally {
-      setConnectingIds((prev) => {
-        const next = new Set(prev);
-        next.delete(id);
-        return next;
-      });
-    }
-  };
-
-  const handleDisconnect = async (id: string) => {
-    try {
-      await disconnectRemote(id);
-      removeActiveId(id);
-      clearRemoteData(id);
-    } catch (e) {
-      console.error("Failed to disconnect:", e);
-    }
-  };
-
-  const handleRemove = async (id: string) => {
-    try {
-      await removeRemoteConnection(id);
-      removeRemote(id);
-      clearRemoteData(id);
-    } catch (e) {
-      console.error("Failed to remove remote connection:", e);
-    }
-  };
-
-  const handlePair = async (host: string, port: number) => {
-    const token = prompt("Enter pairing token:");
-    if (!token) return;
-    try {
-      const result = await pairWithServer(host, port, token);
-      addRemote(result.connection);
-      addActiveId(result.connection.id);
-      if (result.initial_data) {
-        mergeRemoteData(result.connection.id, result.initial_data);
-      }
-    } catch (e) {
-      console.error("Failed to pair:", e);
-    }
-  };
-
-  if (unpaired.length === 0 && remoteConnections.length === 0) return null;
-
-  return (
-    <>
-      {unpaired.length > 0 && (
-        <div className={styles.remoteSection}>
-          <div className={`${styles.repoHeader} ${styles.remoteHeader}`}>
-            <span className={`${styles.repoName} ${styles.sectionLabel}`}>
-              {t("nearby_section")}
-            </span>
-          </div>
-          {unpaired.map((server) => (
-            <div key={`${server.host}:${server.port}`} className={styles.wsItem}>
-              <span className={`${styles.statusDot} ${styles.remoteStatusIdle}`} />
-              <div className={styles.wsInfo}>
-                <span className={styles.wsName}>{server.name || server.host}</span>
-                <span className={styles.wsBranch}>{server.host}</span>
-              </div>
-              <button
-                className={`${styles.iconBtn} ${styles.smallBtn}`}
-                onClick={() => handlePair(server.host, server.port)}
-                title={t("workspace_connect")}
-              >
-                {t("workspace_connect")}
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {remoteConnections.length > 0 && (
-        <div className={styles.remoteSection}>
-          {connectError && (
-            <div className={styles.connectError}>{connectError}</div>
-          )}
-          {remoteConnections.map((conn) => {
-            const isActive = activeRemoteIds.includes(conn.id);
-            const isConnecting = connectingIds.has(conn.id);
-            return (
-              <RemoteConnectionGroup
-                key={conn.id}
-                conn={conn}
-                isActive={isActive}
-                isConnecting={isConnecting}
-                onConnect={() => handleConnect(conn.id)}
-                onDisconnect={() => handleDisconnect(conn.id)}
-                onRemove={() => handleRemove(conn.id)}
-              />
-            );
-          })}
-        </div>
-      )}
-    </>
-  );
-}
-
-function RemoteConnectionGroup({
-  conn,
-  isActive,
-  isConnecting,
-  onConnect,
-  onDisconnect,
-  onRemove,
-}: {
-  conn: import("../../types/remote").RemoteConnectionInfo;
-  isActive: boolean;
-  isConnecting: boolean;
-  onConnect: () => void;
-  onDisconnect: () => void;
-  onRemove: () => void;
-}) {
-  const { t } = useTranslation("sidebar");
-  const repositories = useAppStore((s) => s.repositories);
-  const workspaces = useAppStore((s) => s.workspaces);
-  const selectedWorkspaceId = useAppStore((s) => s.selectedWorkspaceId);
-  const selectWorkspace = useAppStore((s) => s.selectWorkspace);
-  const addWorkspace = useAppStore((s) => s.addWorkspace);
-  const updateWorkspace = useAppStore((s) => s.updateWorkspace);
-  const markWorkspaceAsUnread = useAppStore((s) => s.markWorkspaceAsUnread);
-  const addToast = useAppStore((s) => s.addToast);
-  const repoCollapsed = useAppStore((s) => s.repoCollapsed);
-  const toggleRepoCollapsed = useAppStore((s) => s.toggleRepoCollapsed);
-  const creatingRef = useRef<Set<string>>(new Set());
-  const archivingRef = useRef<Set<string>>(new Set());
-  const [workspaceContextMenu, setWorkspaceContextMenu] = useState<{
-    workspaceId: string;
-    x: number;
-    y: number;
-  } | null>(null);
-
-  const remoteRepos = repositories.filter(
-    (r) => r.remote_connection_id === conn.id
-  );
-  const remoteWorkspaces = workspaces.filter(
-    (w) => w.remote_connection_id === conn.id
-  );
-
-  const handleCreateWorkspace = async (repoId: string) => {
-    if (creatingRef.current.has(repoId)) return;
-    creatingRef.current.add(repoId);
-    try {
-      const generated = await generateWorkspaceName();
-      const result = await sendRemoteCommand(conn.id, "create_workspace", {
-        repository_id: repoId,
-        name: generated.slug,
-      });
-      // Server's create_workspace was changed in the ops-core extraction
-      // (Phase 1) to wrap the row under `workspace` so it can also carry
-      // `default_session_id` and `setup_result`. Accept both shapes —
-      // bare Workspace (legacy) and the new wrapper — so older servers
-      // and the new one both work.
-      const wsPayload = extractRemoteWorkspace(result);
-      if (!wsPayload) {
-        throw new Error("Remote server returned an invalid workspace");
-      }
-      const ws: import("../../types/workspace").Workspace = {
-        ...wsPayload,
-        remote_connection_id: conn.id,
-      };
-      addWorkspace(ws);
-      selectWorkspace(ws.id);
-    } catch (e) {
-      console.error("Failed to create remote workspace:", e);
-    } finally {
-      creatingRef.current.delete(repoId);
-    }
-  };
-
-  const handleArchive = useCallback(async (wsId: string) => {
-    if (archivingRef.current.has(wsId)) return;
-    archivingRef.current.add(wsId);
-    try {
-      await sendRemoteCommand(conn.id, "archive_workspace", {
-        workspace_id: wsId,
-      });
-      updateWorkspace(wsId, {
-        status: "Archived",
-        worktree_path: null,
-        agent_status: "Stopped",
-      });
-      if (selectedWorkspaceId === wsId) selectWorkspace(null);
-    } catch (e) {
-      console.error("Failed to archive remote workspace:", e);
-    } finally {
-      archivingRef.current.delete(wsId);
-    }
-  }, [conn.id, selectedWorkspaceId, selectWorkspace, updateWorkspace]);
-
-  const workspaceContextMenuItems = useMemo<ContextMenuItem[]>(() => {
-    if (!workspaceContextMenu) return [];
-    const ws = remoteWorkspaces.find(
-      (candidate) => candidate.id === workspaceContextMenu.workspaceId,
-    );
-    if (!ws) return [];
-    return buildWorkspaceContextMenuItems(
-      { status: ws.status, worktreePath: null, remote: true },
-      workspaceContextMenuLabels(t),
-      {
-        markAsUnread: () => {
-          markWorkspaceAsUnread(ws.id);
-          addToast(t("context_marked_as_unread"));
-        },
-        archive: ws.status === "Active" ? () => handleArchive(ws.id) : undefined,
-      },
-    );
-  }, [
-    addToast,
-    handleArchive,
-    markWorkspaceAsUnread,
-    remoteWorkspaces,
-    t,
-    workspaceContextMenu,
-  ]);
-
-  return (
-    <div className={styles.repoGroup}>
-      {/* Connection header */}
-      <div className={`${styles.repoHeader} ${styles.remoteConnectionHeader}`}>
-        <span
-          className={`${styles.statusDot} ${styles.remoteStatusDot} ${
-            isConnecting
-              ? styles.remoteStatusIdle
-              : isActive
-                ? styles.remoteStatusActive
-                : styles.remoteStatusStopped
-          }`}
-        />
-        <span className={`${styles.repoName} ${styles.sectionLabel}`}>
-          <span className={styles.repoTitle}>{conn.name}</span>
-        </span>
-        {!isActive && !isConnecting && (
-          <button
-            className={`${styles.iconBtn} ${styles.smallBtnDim}`}
-            onClick={onRemove}
-            title={t("remote_remove")}
-          >
-            <X size={12} />
-          </button>
-        )}
-        <button
-          className={`${styles.iconBtn} ${isConnecting ? styles.smallBtnConnecting : styles.smallBtn}`}
-          onClick={() => (isActive ? onDisconnect() : onConnect())}
-          disabled={isConnecting}
-          title={isConnecting ? t("workspace_connecting") : isActive ? t("workspace_disconnect") : t("workspace_connect")}
-        >
-          {isConnecting ? "…" : isActive ? "×" : "→"}
-        </button>
-      </div>
-
-      {/* Remote repos and their workspaces */}
-      {isActive &&
-        remoteRepos.map((repo) => {
-          const collapsed = repoCollapsed[repo.id];
-          const repoWs = remoteWorkspaces.filter(
-            (ws) => ws.repository_id === repo.id && ws.status === "Active"
-          );
-          const runningCount = repoWs.filter(
-            (ws) => ws.agent_status === "Running"
-          ).length;
-
-          return (
-            <div key={repo.id}>
-              <div
-                className={`${styles.repoHeader} ${styles.remoteRepoHeader}`}
-                onClick={() => toggleRepoCollapsed(repo.id)}
-              >
-                <span className={styles.chevron}>
-                  {collapsed ? "›" : "⌄"}
-                </span>
-                <span className={styles.repoName}>
-                  {repo.icon && (
-                    <RepoIcon icon={repo.icon} className={styles.repoIcon} />
-                  )}
-                  <span className={styles.repoTitle}>{repo.name}</span>
-                  {runningCount > 0 && (
-                    <span className={styles.runningBadge}>{runningCount}</span>
-                  )}
-                </span>
-                <button
-                  className={styles.iconBtn}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleCreateWorkspace(repo.id);
-                  }}
-                  title={t("new_workspace_remote")}
-                >
-                  +
-                </button>
-              </div>
-              {!collapsed &&
-                repoWs.map((ws) => (
-                  <div
-                    key={ws.id}
-                    className={`${styles.wsItem} ${selectedWorkspaceId === ws.id ? styles.wsSelected : ""}`}
-                    onClick={() => selectWorkspace(ws.id)}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      setWorkspaceContextMenu({
-                        workspaceId: ws.id,
-                        x: e.clientX,
-                        y: e.clientY,
-                      });
-                    }}
-                  >
-                    {isAgentBusy(ws.agent_status) ? (
-                      <span className={styles.statusSpinner} aria-hidden="true">
-                        <span className={styles.statusSpinnerRing} />
-                      </span>
-                    ) : (
-                      <span
-                        className={`${styles.statusDot} ${
-                          ws.agent_status === "Stopped"
-                            ? styles.remoteStatusStopped
-                            : styles.remoteStatusIdle
-                        }`}
-                      />
-                    )}
-                    <div className={styles.wsInfo}>
-                      <span className={styles.wsName}>{ws.name}</span>
-                      <span className={styles.wsBranch}>{ws.branch_name}</span>
-                    </div>
-                    <div className={styles.wsActions}>
-                      <button
-                        className={styles.iconBtn}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleArchive(ws.id);
-                        }}
-                        title={t("archive_workspace")}
-                      >
-                        <Archive size={12} />
-                      </button>
-                    </div>
-                  </div>
-                ))}
-            </div>
-          );
-        })}
-
-      {/* Show placeholder when connected but no repos */}
-      {isActive && remoteRepos.length === 0 && (
-        <div className={`${styles.wsItem} ${styles.remotePlaceholder}`}>
-          <div className={styles.wsInfo}>
-            <span className={styles.wsName}>{t("no_remote_repos")}</span>
-          </div>
-        </div>
-      )}
-      {workspaceContextMenu && workspaceContextMenuItems.length > 0 && (
-        <ContextMenu
-          x={workspaceContextMenu.x}
-          y={workspaceContextMenu.y}
-          items={workspaceContextMenuItems}
-          onClose={() => setWorkspaceContextMenu(null)}
-          dataTestId="remote-workspace-context-menu"
-        />
-      )}
-    </div>
-  );
-}
-
 function ShareButton({ openModal }: { openModal: (name: string) => void }) {
   const { t } = useTranslation("sidebar");
   const running = useAppStore((s) => s.localServerRunning);
@@ -1804,7 +1249,7 @@ function ShareButton({ openModal }: { openModal: (name: string) => void }) {
       openModal("share");
     } catch (e) {
       console.error("Failed to start server:", e);
-      alert(`Failed to start server: ${e}`);
+      alert(t("start_server_failed", { error: String(e) }));
     } finally {
       setLoading(false);
     }
@@ -1817,7 +1262,7 @@ function ShareButton({ openModal }: { openModal: (name: string) => void }) {
       title={running ? t("share_active_title") : t("share_inactive_title")}
       disabled={loading}
     >
-      <Share2 size={16} />
+      <Icon name="share" size={16} />
     </button>
   );
 }

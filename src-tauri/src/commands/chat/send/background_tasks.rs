@@ -15,14 +15,10 @@ use claudette::agent::workflow_progress::WorkflowActivityStatusEvent;
 use claudette::agent::{
     AgentEvent, InnerStreamEvent, StartContentBlock, StreamEvent, WorkflowProgressEntry,
 };
-use claudette::chat::{
-    BuildAssistantArgs, assistant_usage_fields_from_result, build_assistant_chat_message,
-    extract_assistant_text, extract_event_thinking,
-};
 use claudette::db::{CLAUDETTE_TERMINAL_TITLE, Database};
 use claudette::model::{TerminalTab, TerminalTabKind};
 
-use crate::commands::chat::{AgentStreamPayload, now_iso};
+use crate::commands::chat::now_iso;
 use crate::state::{AgentSessionState, AppState};
 
 pub(super) fn emit_agent_background_task_event(
@@ -197,6 +193,42 @@ pub(super) fn mirror_background_task_output(
     });
 }
 
+/// The background task holding the workspace's shared Claudette terminal
+/// tab while it is still live; see
+/// [`crate::commands::terminal::live_agent_shell_task_id`].
+pub(super) async fn live_shell_task_id(
+    app: &AppHandle,
+    db_path: &Path,
+    workspace_id: &str,
+) -> Option<String> {
+    let tab = Database::open(db_path)
+        .ok()?
+        .get_agent_shell_terminal_tab_by_workspace(workspace_id)
+        .ok()??;
+    let app_state = app.state::<AppState>();
+    crate::commands::terminal::live_agent_shell_task_id(&app_state, &tab).await
+}
+
+/// Whether a notification for `task_id` may write the shared terminal tab
+/// while `live_task_id` holds it: only the holder's own notifications may.
+/// The holder can still be bound by its tool-use id, before the tool result
+/// reports the task id.
+fn notification_owns_shell_tab(
+    live_task_id: Option<&str>,
+    task_id: &str,
+    tool_use_id: Option<&str>,
+) -> bool {
+    live_task_id.is_none_or(|live| live == task_id || Some(live) == tool_use_id)
+}
+
+/// The task id to bind the shared terminal tab to for a task notification.
+/// A notification whose task id is its own tool-use id reports a plain
+/// command execution (Codex reports every command this way), not a
+/// background task, so it leaves the tab unbound.
+fn shell_tab_task_id<'a>(task_id: &'a str, tool_use_id: Option<&str>) -> Option<&'a str> {
+    (tool_use_id != Some(task_id)).then_some(task_id)
+}
+
 pub(super) fn get_or_create_agent_shell_terminal_tab(
     db_path: &std::path::Path,
     workspace_id: &str,
@@ -312,7 +344,7 @@ pub(super) async fn arm_background_task_from_system_notification(
 /// `running_background_tasks` (via [`apply_task_notification_status`]);
 /// non-terminal System notifications re-arm it. Shared by the wake's injected-
 /// turn loop and [`drain_pending_task_notifications`] so both stay in sync.
-async fn apply_stream_task_notification(
+pub(super) async fn apply_stream_task_notification(
     event: &AgentEvent,
     app: &AppHandle,
     db_path: &Path,
@@ -578,12 +610,23 @@ impl BackgroundTaskInputTracker {
         if let Err(err) = append_agent_bash_output(path, echo.into_bytes()).await {
             tracing::warn!(target: "claudette::chat", error = %err, "failed to write agent bash output");
         }
-        if get_or_create_agent_shell_terminal_tab(db_path, workspace_id, chat_session_id).is_some()
+        // A new background command takes the tab over (it lists one task at
+        // a time) and binds it by tool-use id until the tool result reports
+        // the task id, so the row and its command show from the start. A
+        // foreground command leaves a live background task alone.
+        if (start.run_in_background
+            || live_shell_task_id(app, db_path, workspace_id)
+                .await
+                .is_none())
+            && get_or_create_agent_shell_terminal_tab(db_path, workspace_id, chat_session_id)
+                .is_some()
             && let Ok(db) = Database::open(db_path)
         {
             let _ = db.update_agent_shell_terminal_tab_status(
                 chat_session_id,
-                None,
+                start
+                    .run_in_background
+                    .then_some(input.tool_use_id.as_str()),
                 if start.run_in_background {
                     "running"
                 } else {
@@ -706,7 +749,17 @@ pub(super) async fn apply_task_notification_status(
     summary: Option<&str>,
     output_file: Option<&str>,
 ) {
-    let _ = get_or_create_agent_shell_terminal_tab(db_path, workspace_id, chat_session_id);
+    // Rebinding the tab to its session resets the task fields, so skip it
+    // while a live background task holds the tab, and let only that task's
+    // own notifications write the tab. Another task's notification (a
+    // Workflow, a backgrounded Agent, a plain command) leaves it alone.
+    let shell_task_id = shell_tab_task_id(task_id, tool_use_id);
+    let live_task_id = live_shell_task_id(app, db_path, workspace_id).await;
+    let keep_shell_binding =
+        !notification_owns_shell_tab(live_task_id.as_deref(), task_id, tool_use_id);
+    if live_task_id.is_none() {
+        let _ = get_or_create_agent_shell_terminal_tab(db_path, workspace_id, chat_session_id);
+    }
     let Ok(db) = Database::open(db_path) else {
         return;
     };
@@ -758,12 +811,14 @@ pub(super) async fn apply_task_notification_status(
         summary.filter(|s| !s.trim().is_empty()),
         trusted_output_file.as_deref(),
     );
-    let _ = db.update_agent_shell_terminal_tab_status(
-        chat_session_id,
-        Some(task_id),
-        status,
-        summary.filter(|s| !s.trim().is_empty()),
-    );
+    if !keep_shell_binding {
+        let _ = db.update_agent_shell_terminal_tab_status(
+            chat_session_id,
+            shell_task_id,
+            status,
+            summary.filter(|s| !s.trim().is_empty()),
+        );
+    }
     let tab = db
         .get_terminal_tab_by_agent_task(chat_session_id, task_id)
         .ok()
@@ -949,6 +1004,11 @@ pub(super) fn schedule_background_task_wake(
         };
 
         let mut rx = ps.subscribe();
+        // The Claude CLI answers a task notification itself by starting a turn
+        // once idle; the detached-turn watcher records that turn. Count those
+        // from here so the wake only injects its own prompt for a CLI that
+        // does not, instead of sending a duplicate.
+        let detached_turns_before = ps.detached_turns_started();
         let completion = loop {
             let event = match tokio::time::timeout(Duration::from_secs(600), rx.recv()).await {
                 Ok(Ok(event)) => event,
@@ -1039,6 +1099,16 @@ pub(super) fn schedule_background_task_wake(
             let mut agents = app_state.agents.write().await;
             if let Some(session) = agents.get_mut(&chat_session_id) {
                 session.background_wake_active = false;
+                // The process this wake watched is gone: forget its tasks,
+                // unless the session has already moved on to a new process
+                // whose tasks are its own.
+                let process_gone = session
+                    .persistent_session
+                    .as_ref()
+                    .is_none_or(|current| std::sync::Arc::ptr_eq(current, &ps));
+                if process_gone {
+                    session.forget_background_tasks();
+                }
             }
             return;
         };
@@ -1058,6 +1128,23 @@ pub(super) fn schedule_background_task_wake(
             completion.output_file.as_deref(),
         )
         .await;
+
+        // Give the CLI a moment to dequeue the notification and start its own
+        // turn before deciding whether a wake prompt is needed at all.
+        tokio::time::sleep(CLI_SELF_CONTINUE_GRACE).await;
+        if ps.detached_turns_started() > detached_turns_before {
+            tracing::debug!(
+                target: "claudette::chat",
+                chat_session_id = %chat_session_id,
+                task_id = %completion.task_id,
+                "CLI answered the background task itself; skipping wake prompt"
+            );
+            // The CLI's own turn holds `active_pid` (via the detached-turn
+            // watcher), so leave it alone.
+            finish_background_wake(app, db_path, workspace_id, chat_session_id, &ps, None, None)
+                .await;
+            return;
+        }
 
         let trusted_output =
             read_background_output_for_prompt(trusted_output_file.as_deref()).await;
@@ -1111,9 +1198,12 @@ pub(super) fn schedule_background_task_wake(
         crate::tray::rebuild_tray(&app);
 
         let mut turn_rx = handle.event_rx;
-        let mut last_assistant_msg_id: Option<String> = None;
-        let mut pending_thinking: Option<String> = None;
-        let mut latest_usage: Option<claudette::agent::TokenUsage> = None;
+        let mut recorder = super::detached_turns::TurnRecorder::new(
+            app.clone(),
+            db_path.clone(),
+            workspace_id.clone(),
+            chat_session_id.clone(),
+        );
         // Gap 4: a wedged CLI (no Result, no exit) would block this loop forever
         // and leave `background_wake_active` stuck true, permanently rejecting
         // every future wake for the session. A live wake turn streams events
@@ -1135,110 +1225,68 @@ pub(super) fn schedule_background_task_wake(
                     break;
                 }
             };
-
-            apply_stream_task_notification(&event, &app, &db_path, &workspace_id, &chat_session_id)
-                .await;
-
-            super::route_turn_control_request(&app, &workspace_id, &chat_session_id, &event).await;
-
-            if let AgentEvent::Stream(StreamEvent::Stream {
-                event: InnerStreamEvent::MessageDelta { usage: Some(u) },
-            }) = &event
-            {
-                latest_usage = Some(u.clone());
-            }
-
-            if let AgentEvent::Stream(StreamEvent::Assistant { message }) = &event {
-                let full_text = extract_assistant_text(message);
-                if let Some(t) = extract_event_thinking(message) {
-                    pending_thinking = Some(match pending_thinking.take() {
-                        Some(mut existing) => {
-                            existing.push_str(&t);
-                            existing
-                        }
-                        None => t,
-                    });
-                }
-                if !full_text.trim().is_empty()
-                    && let Ok(db) = Database::open(&db_path)
-                {
-                    let msg = build_assistant_chat_message(BuildAssistantArgs {
-                        workspace_id: &workspace_id,
-                        chat_session_id: &chat_session_id,
-                        content: full_text,
-                        thinking: pending_thinking.take(),
-                        usage: latest_usage.take(),
-                        created_at: now_iso(),
-                    });
-                    let msg_id = msg.id.clone();
-                    if db.insert_chat_message(&msg).is_ok() {
-                        last_assistant_msg_id = Some(msg_id);
-                    }
-                }
-            }
-
-            if let AgentEvent::Stream(StreamEvent::Result {
-                total_cost_usd,
-                duration_ms,
-                usage,
-                ..
-            }) = &event
-                && let Ok(db) = Database::open(&db_path)
-                && let Some(ref msg_id) = last_assistant_msg_id
-            {
-                if let Some(usage) = usage {
-                    let usage = assistant_usage_fields_from_result(usage);
-                    let _ = db.update_chat_message_usage_if_missing(
-                        msg_id,
-                        usage.input_tokens,
-                        usage.output_tokens,
-                        usage.cache_read_input_tokens,
-                        usage.cache_creation_input_tokens,
-                    );
-                }
-                if let (Some(cost), Some(dur)) = (total_cost_usd, duration_ms) {
-                    let _ = db.update_chat_message_cost(msg_id, *cost, *dur);
-                }
-            }
-
-            let is_done = matches!(
-                &event,
-                AgentEvent::Stream(StreamEvent::Result { .. }) | AgentEvent::ProcessExited(_)
-            );
-
-            let payload = AgentStreamPayload {
-                workspace_id: workspace_id.clone(),
-                chat_session_id: chat_session_id.clone(),
-                event,
-            };
-            let _ = app.emit("agent-stream", &payload);
-
-            if is_done {
+            if recorder.record(event).await {
                 break;
             }
         }
 
-        let should_retry = {
-            let mut agents = app_state.agents.write().await;
-            if let Some(session) = agents.get_mut(&chat_session_id) {
-                session.background_wake_active = false;
-                if session.active_pid == Some(ps.pid()) {
-                    session.active_pid = None;
-                }
-                !session.running_background_tasks.is_empty() && session.persistent_session.is_some()
-            } else {
-                false
-            }
-        };
-        crate::tray::rebuild_tray(&app);
-
-        // Skip the re-arm if the turn wedged: a duplicate wake stacked behind a
-        // possibly-still-live turn would violate the single-turn invariant.
-        if should_retry && !wake_turn_wedged {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            schedule_background_task_wake(app, db_path, workspace_id, chat_session_id);
-        }
+        finish_background_wake(
+            app,
+            db_path,
+            workspace_id,
+            chat_session_id,
+            &ps,
+            Some(wake_turn_wedged),
+            Some(recorder.into_factory_turn()),
+        )
+        .await;
     });
+}
+
+/// How long the wake waits, after a task's terminal notification, for the CLI
+/// to start its own turn about it.
+const CLI_SELF_CONTINUE_GRACE: Duration = Duration::from_millis(1500);
+
+/// Clear the in-flight wake and re-arm it while other tasks are still running.
+/// `wake_turn` is `Some(wedged)` when the wake ran its own turn (and so holds
+/// `active_pid`), `None` when it skipped its prompt. `factory_turn` is the
+/// wake turn's factory observer; its end is reported once the wake flags are
+/// cleared, so the factory sees the real state, and never for a wedged turn.
+async fn finish_background_wake(
+    app: AppHandle,
+    db_path: PathBuf,
+    workspace_id: String,
+    chat_session_id: String,
+    ps: &std::sync::Arc<claudette::agent::AgentSession>,
+    wake_turn: Option<bool>,
+    factory_turn: Option<crate::commands::factory::orchestrator::TurnObserver>,
+) {
+    let wake_turn_wedged = wake_turn.unwrap_or(false);
+    let app_state = app.state::<AppState>();
+    let should_retry = {
+        let mut agents = app_state.agents.write().await;
+        if let Some(session) = agents.get_mut(&chat_session_id) {
+            session.background_wake_active = false;
+            if wake_turn.is_some() && session.active_pid == Some(ps.pid()) {
+                session.active_pid = None;
+            }
+            !session.running_background_tasks.is_empty() && session.persistent_session.is_some()
+        } else {
+            false
+        }
+    };
+    crate::tray::rebuild_tray(&app);
+    // After the wake flags are cleared, so the factory sees the real state.
+    if !wake_turn_wedged && let Some(factory_turn) = factory_turn {
+        factory_turn.finish(&app, &chat_session_id);
+    }
+
+    // Skip the re-arm if the turn wedged: a duplicate wake stacked behind a
+    // possibly-still-live turn would violate the single-turn invariant.
+    if should_retry && !wake_turn_wedged {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        schedule_background_task_wake(app, db_path, workspace_id, chat_session_id);
+    }
 }
 
 #[cfg(test)]
@@ -1246,7 +1294,8 @@ mod tests {
     use super::{
         BackgroundTaskCompletion, BackgroundTaskInputTracker,
         build_background_task_completion_prompt, is_terminal_task_status, markdown_code_fence_for,
-        should_arm_wake_for_status, should_defer_persistent_restart_for_state, terminal_text,
+        notification_owns_shell_tab, shell_tab_task_id, should_arm_wake_for_status,
+        should_defer_persistent_restart_for_state, terminal_text,
     };
     use claudette::agent::{
         AgentEvent, InnerStreamEvent, StartContentBlock, StreamEvent, UserContentBlock,
@@ -1301,6 +1350,7 @@ mod tests {
             uuid: None,
             is_replay: false,
             is_synthetic: true,
+            parent_tool_use_id: None,
         });
 
         tracker.observe_bash_input_delta(&non_bash_result);
@@ -1548,5 +1598,43 @@ mod tests {
 
         let _ = std::fs::remove_file(source);
         let _ = std::fs::remove_file(destination);
+    }
+
+    #[test]
+    fn only_the_live_task_writes_the_shell_tab() {
+        // No live task: any notification may claim the tab.
+        assert!(notification_owns_shell_tab(None, "wf-1", Some("toolu_wf")));
+        // The holder's own notification, by task id or by the tool-use id it
+        // was provisionally bound with.
+        assert!(notification_owns_shell_tab(
+            Some("bg-1"),
+            "bg-1",
+            Some("toolu_1")
+        ));
+        assert!(notification_owns_shell_tab(
+            Some("toolu_1"),
+            "bg-1",
+            Some("toolu_1")
+        ));
+        // Another task (a Workflow finishing, a Codex command) leaves it alone.
+        assert!(!notification_owns_shell_tab(
+            Some("bg-1"),
+            "wf-1",
+            Some("toolu_wf")
+        ));
+        assert!(!notification_owns_shell_tab(
+            Some("bg-1"),
+            "item_7",
+            Some("item_7")
+        ));
+    }
+
+    #[test]
+    fn plain_command_notifications_do_not_bind_the_shell_tab() {
+        // Background Bash: the task id differs from the tool-use id.
+        assert_eq!(shell_tab_task_id("bg-1", Some("toolu_1")), Some("bg-1"));
+        assert_eq!(shell_tab_task_id("bg-1", None), Some("bg-1"));
+        // A command-execution item reported as its own task (Codex).
+        assert_eq!(shell_tab_task_id("item_7", Some("item_7")), None);
     }
 }

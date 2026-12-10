@@ -1,5 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { Workspace } from "../../types";
+import { sendRemoteCommand } from "./remote";
+import { remoteConnectionForWorkspace } from "./remoteRouting";
+import type { BackendWorkspace } from "../../types";
 import type { CreateWorkspaceResult, SetupResult } from "../../types/repository";
 import type { WorkspaceEnvTrustNeededPayload } from "../../types/env";
 import type { RepositoryInputValues } from "../../types/repositoryInput";
@@ -21,7 +23,8 @@ export function createWorkspace(
 }
 
 export interface ForkWorkspaceResult {
-  workspace: Workspace;
+  /** Backend row: lacks `remote_connection_id`; stamp before storing. */
+  workspace: BackendWorkspace;
   session_resumed: boolean;
 }
 
@@ -48,7 +51,27 @@ export function archiveWorkspace(id: string, skipArchiveScript?: boolean): Promi
   return invoke("archive_workspace", { id, skipArchiveScript: skipArchiveScript ?? false });
 }
 
-export function restoreWorkspace(id: string): Promise<string> {
+/** Put a local workspace to sleep: stops its agent processes and watchers,
+ *  and the background loops (SCM polling, branch reconcile, scheduled
+ *  tasks) skip it until it wakes. Terminals are closed by the frontend. */
+export function sleepWorkspace(id: string): Promise<void> {
+  return invoke("sleep_workspace", { id });
+}
+
+/** Wake a sleeping local workspace. Resolves to whether it was asleep. */
+export function wakeWorkspace(id: string): Promise<boolean> {
+  return invoke("wake_workspace", { id });
+}
+
+/** Restore an archived workspace; resolves to its recreated worktree path. */
+export async function restoreWorkspace(id: string): Promise<string> {
+  const connectionId = remoteConnectionForWorkspace(id);
+  if (connectionId) {
+    const result = (await sendRemoteCommand(connectionId, "restore_workspace", {
+      workspace_id: id,
+    })) as { worktree_path: string };
+    return result.worktree_path;
+  }
   return invoke("restore_workspace", { id });
 }
 

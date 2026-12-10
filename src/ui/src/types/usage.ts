@@ -16,6 +16,14 @@ export interface UsageData {
   seven_day_sonnet: UsageLimit | null;
   seven_day_opus: UsageLimit | null;
   extra_usage: ExtraUsage | null;
+  /** Limit buckets the API returned beyond the named ones, keyed by API
+   *  field (e.g. `seven_day_fable`), sorted by key. Absent from older
+   *  backends. */
+  other_limits?: NamedUsageLimit[];
+}
+
+export interface NamedUsageLimit extends UsageLimit {
+  key: string;
 }
 
 export interface ClaudeCodeUsage {
@@ -30,9 +38,10 @@ export interface ClaudeCodeUsage {
 //
 // Mirrors `claudette::usage::{UsageSnapshot, UsageBucket}` on the Rust side.
 // One snapshot per chat session, with the data source chosen by backend kind:
-//  - Anthropic family (with experimental flag on) → OAuth subscription buckets
-//  - Anthropic family (flag off)                 → empty stub, `experimental_disabled = true`
-//  - Codex Native / OpenAI / OpenRouter / Ollama → local-aggregate
+//  - Anthropic family → OAuth subscription buckets (local-aggregate when the
+//    session has no Pro/Max OAuth login, e.g. API-key auth)
+//  - Codex / Antigravity → live plan quotas when available, else local-aggregate
+//  - OpenAI / OpenRouter / Ollama → local-aggregate
 //    of `chat_messages` rows, plus provider-specific extras (Codex plan label,
 //    OpenRouter credit balance).
 // -----------------------------------------------------------------------------
@@ -70,8 +79,12 @@ export interface UsageSnapshot {
   buckets: UsageBucket[];
   note: string | null;
   fetched_at_ms: number;
-  /** True when the indicator should render in disabled (greyed) mode
-   *  because the active backend is Claude-family but the user hasn't
-   *  enabled the experimental Claude Code Usage flag. */
-  experimental_disabled: boolean;
 }
+
+/** Account-level sources the Usage panel queries through
+ *  `get_account_usage`. Mirrors `claudette::usage::AccountUsageProvider`.
+ *  Claude is read separately through `get_claude_code_usage`. */
+export type AccountUsageProvider = "codex" | "antigravity";
+
+/** Every provider the Usage panel can show, in display order. */
+export type UsageProviderId = "claude" | AccountUsageProvider;

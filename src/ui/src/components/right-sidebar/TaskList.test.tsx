@@ -5,7 +5,21 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TaskStatus, TrackedTask } from "../../hooks/useTaskTracker";
 import type { WorkspaceTaskHistoryResult } from "../../hooks/useWorkspaceTaskHistory";
+import "../../i18n";
+const stopAgentBackgroundTask = vi.hoisted(() => vi.fn(() => Promise.resolve()));
+vi.mock("../../services/tauri/pty", () => ({
+  stopAgentBackgroundTask,
+}));
+
+import { useAppStore } from "../../stores/useAppStore";
+import { subagentSessionKey } from "../../types/subagent";
+import type { TerminalTab } from "../../types/terminal";
+import enCommon from "../../locales/en/common.json";
+import { AgentsPanel } from "./AgentsPanel";
 import { TaskList } from "./TaskList";
+
+/** The Agents tab's empty line. */
+const EMPTY = enCommon.tasks_none;
 
 const mountedRoots: Root[] = [];
 const mountedContainers: HTMLElement[] = [];
@@ -187,6 +201,32 @@ function taskHistory(): WorkspaceTaskHistoryResult {
 }
 
 describe("TaskList", () => {
+  it("opens a linked teammate tab through session selection without dispatching work", async () => {
+    const history = taskHistory();
+    const session = { ...history.sessions[0].session, status: "Active" as const, archived_at: null };
+    useAppStore.setState({
+      selectedWorkspaceId: session.workspace_id,
+      sessionsByWorkspace: { [session.workspace_id]: [session] },
+      activeFileTabByWorkspace: { [session.workspace_id]: "readme.md" },
+      selectedSessionIdByWorkspaceId: { [session.workspace_id]: "parent" },
+    });
+    const container = await render(<TaskList taskHistory={{
+      ...history, subagents: [{
+        id: "child", label: "Review upgrade", status: "needs_approval", tasks: [], completedCount: 0, totalCount: 0,
+        agent: { status: "needs_approval", linkedSessionId: session.id, reportKind: "result", report: "Patch ready" },
+      }],
+    }} />);
+    expect(container.textContent).toContain("Needs approval");
+    expect(container.textContent).toContain("Result reported");
+    const button = [...container.querySelectorAll("button")].find((b) => b.textContent === "Open teammate tab");
+    expect(button).toBeDefined();
+    await act(async () => button!.click());
+    const store = useAppStore.getState();
+    expect(store.selectedSessionIdByWorkspaceId[session.workspace_id]).toBe(session.id);
+    expect(store.activeFileTabByWorkspace[session.workspace_id]).toBeFalsy();
+    expect(store.sessionsByWorkspace[session.workspace_id]).toEqual([session]);
+  });
+
   it("renders current tasks and collapsed session history", async () => {
     const container = await render(<TaskList taskHistory={taskHistory()} />);
 
@@ -197,6 +237,154 @@ describe("TaskList", () => {
     expect(container.textContent).toContain("Archived");
     expect(container.textContent).toContain("Run 1");
     expect(container.textContent).not.toContain("Preserve old checklist");
+  });
+
+  it("is empty only when there are no tasks, processes or child runs", async () => {
+    useAppStore.setState({
+      selectedWorkspaceId: "ws",
+      selectedSessionIdByWorkspaceId: { ws: "chat" },
+      workspaces: [],
+      childProcesses: {},
+      childRuns: {},
+    });
+    const empty = await render(<TaskList taskHistory={historyWith([])} />);
+    expect(empty.textContent).toContain(EMPTY);
+
+    useAppStore.setState({
+      childRuns: {
+        [subagentSessionKey(null, "chat")]: [{
+          id: "r1", session_id: "chat", name: "probe", command: "sleep 20", harness: null, pid: 7,
+          status: "completed", exit_code: 0, summary: null, log_path: "/data/child-runs/r1.log",
+          started_at: "2026-12-02T10:00:00.000000Z", updated_at: "2026-12-02T10:00:20.000000Z",
+          finished_at: "2026-12-02T10:00:20.000000Z", stop_requested: false,
+        }],
+      },
+    });
+    const withRun = await render(<TaskList taskHistory={historyWith([])} />);
+    expect(withRun.textContent).not.toContain(EMPTY);
+    expect(withRun.textContent).toContain("probe");
+
+    useAppStore.setState({
+      childRuns: {},
+      childProcesses: {
+        [subagentSessionKey(null, "chat")]: {
+          receivedAt: Date.now(),
+          snapshot: { chat_session_id: "chat", sampled_at: 1, processes: [{ pid: 5, ppid: 1, name: "cargo" }] },
+        },
+      },
+    });
+    const withProcess = await render(<TaskList taskHistory={historyWith([])} />);
+    expect(withProcess.textContent).not.toContain(EMPTY);
+    expect(withProcess.textContent).toContain("cargo");
+    useAppStore.setState({ childProcesses: {}, childRuns: {}, selectedWorkspaceId: null, selectedSessionIdByWorkspaceId: {} });
+  });
+
+  it("shows a native worker's summary once, as its action line", async () => {
+    const history = taskHistory();
+    history.subagents = [{
+      id: "codex-1", label: "Worker", tasks: [], completedCount: 0, totalCount: 0, status: "running",
+      agent: { status: "running", summary: "Reading the session store" },
+    }];
+    const container = await render(<TaskList taskHistory={history} />);
+    expect(container.textContent?.split("Reading the session store").length).toBe(2);
+  });
+
+  it("renders failed/stopped totals, per-agent stop, and jump-to-chat expansion/tab-switch", async () => {
+    stopAgentBackgroundTask.mockClear();
+    const a1 = {
+      toolUseId: "a1",
+      toolName: "Agent",
+      inputJson: JSON.stringify({ description: "Live scout" }),
+      resultText: "",
+      collapsed: true,
+      summary: "Live scout",
+      agentStatus: "running",
+      agentTaskId: "task-live-1",
+    };
+    const a2 = {
+      toolUseId: "a2",
+      toolName: "Agent",
+      inputJson: JSON.stringify({ description: "Broken scout" }),
+      resultText: "",
+      collapsed: true,
+      summary: "Broken scout",
+      agentStatus: "failed",
+      agentResultText: "Rate limit exceeded",
+    };
+    const a3 = {
+      toolUseId: "a3",
+      toolName: "Agent",
+      inputJson: JSON.stringify({ description: "Disconnected scout" }),
+      resultText: "",
+      collapsed: true,
+      summary: "Disconnected scout",
+      agentStatus: "running",
+    };
+    useAppStore.setState({
+      selectedSessionIdByWorkspaceId: { "ws-1": "s-1" },
+      activeFileTabByWorkspace: { "ws-1": "src/main.rs" },
+      toolActivities: { "s-1": [a1, a2, a3] },
+      collapsedToolGroupsBySession: { "s-1": { "agents:a1": true, "agent:a2": true } },
+    });
+    // Mount a fake chat row target so we can assert scroll + highlight.
+    const fakeRow = document.createElement("div");
+    fakeRow.setAttribute("data-agent-tool-use-id", "a2");
+    const scrollIntoView = vi.fn();
+    fakeRow.scrollIntoView = scrollIntoView;
+    document.body.appendChild(fakeRow);
+    mountedContainers.push(fakeRow);
+
+    const history = taskHistory();
+    history.sessions = [{
+      session: {
+        ...history.sessions[0].session,
+        id: "s-1",
+        name: "Chat",
+        status: "Active",
+      },
+      runs: [{
+        id: "h-a3", sequence: 1, label: "Disconnected scout", tasks: [],
+        completedCount: 0, totalCount: 0,
+        agent: { status: "disconnected", toolUseId: "a3" },
+      }],
+    }];
+    const container = await render(<TaskList taskHistory={history} workspaceId="ws-1" />);
+    expect(container.textContent).toContain("1 running");
+    expect(container.textContent).toContain("0 done");
+    expect(container.textContent).toContain("1 failed");
+    expect(container.textContent).toContain("1 stopped");
+    // The disconnected sibling must show its stopped glyph (`sleeping` crescent
+    // via `taskStateGlyph("stopped")`), not a pulsing running glyph.
+    const pane = container.querySelector('section[aria-label="Waiting on 1 agent"]')!;
+    const glyphs = [...pane.querySelectorAll("[data-state]")].map((el) =>
+      el.getAttribute("data-state"),
+    );
+    expect(glyphs).toEqual(["running", "stopped", "sleeping"]);
+    expect(pane.textContent).toContain("Disconnected");
+
+    // Per-agent compact Stop button stops only the running agent.
+    const stopBtn = pane.querySelector('button[aria-label="Stop Live scout"]') as HTMLButtonElement;
+    expect(stopBtn).toBeTruthy();
+    await act(async () => stopBtn.click());
+    expect(stopAgentBackgroundTask).toHaveBeenCalledWith("s-1", "task-live-1");
+
+    // Clicking an agent clears any active file tab, expands both the rollup
+    // group and the individual row, scrolls it into view, and highlights it.
+    const buttons = [...pane.querySelectorAll("button")];
+    const target = buttons.find((b) => b.textContent?.includes("Broken scout")) as HTMLButtonElement;
+    await act(async () => target.click());
+    expect(useAppStore.getState().activeFileTabByWorkspace["ws-1"]).toBeNull();
+    expect(useAppStore.getState().collapsedToolGroupsBySession["s-1"]?.["agents:a1"]).toBe(false);
+    expect(useAppStore.getState().collapsedToolGroupsBySession["s-1"]?.["agent:a2"]).toBe(false);
+    expect(scrollIntoView).toHaveBeenCalled();
+    expect(fakeRow.dataset.highlighted).toBe("true");
+
+    useAppStore.setState({
+      selectedSessionIdByWorkspaceId: {},
+      activeFileTabByWorkspace: {},
+      toolActivities: {},
+      collapsedToolGroupsBySession: {},
+    });
   });
 
   it("renders subagent buckets under their agent label", async () => {
@@ -402,5 +590,93 @@ describe("TaskList", () => {
     });
     expect(scrollIntoView).toHaveBeenCalled();
     expect(jumpToCurrentPill(container)).toBeNull();
+  });
+});
+
+describe("AgentsPanel", () => {
+  const chatKey = subagentSessionKey(null, "chat");
+  function backgroundTab(): TerminalTab {
+    return {
+      id: 7,
+      workspace_id: "ws",
+      title: "bun run dev",
+      kind: "agent_task",
+      is_script_output: false,
+      sort_order: 7,
+      created_at: new Date(Date.now() - 20_000).toISOString(),
+      agent_chat_session_id: "chat",
+      agent_task_id: "bg-1",
+      task_status: "running",
+      task_summary: null,
+    };
+  }
+  function childRun() {
+    return {
+      id: "r1", session_id: "chat", name: "probe", command: "sleep 20", harness: "codex", pid: 7,
+      status: "running" as const, exit_code: null, summary: null, log_path: "/data/child-runs/r1.log",
+      started_at: new Date(Date.now() - 5_000).toISOString(), updated_at: new Date().toISOString(),
+      finished_at: null, stop_requested: false,
+    };
+  }
+  const sectionLabels = (container: HTMLElement) =>
+    [...container.querySelectorAll("section[aria-label]")].map((s) => s.getAttribute("aria-label"));
+
+  beforeEach(() => {
+    useAppStore.setState({
+      selectedWorkspaceId: "ws",
+      selectedSessionIdByWorkspaceId: { ws: "chat" },
+      workspaces: [],
+      childProcesses: {},
+      childRuns: {},
+      agentBackgroundTasksBySessionId: {},
+    });
+  });
+  afterEach(() => {
+    useAppStore.setState({
+      childProcesses: {}, childRuns: {}, agentBackgroundTasksBySessionId: {},
+      selectedWorkspaceId: null, selectedSessionIdByWorkspaceId: {},
+    });
+  });
+
+  it("shows the empty line for a chat with nothing at all", async () => {
+    const container = await render(<AgentsPanel workspaceId="ws" taskHistory={historyWith([])} />);
+    expect(container.textContent).toContain(EMPTY);
+  });
+
+  it("lists launched agents next to background processes when the checklist is empty", async () => {
+    useAppStore.setState({
+      agentBackgroundTasksBySessionId: { chat: [backgroundTab()] },
+      childRuns: { [chatKey]: [childRun()] },
+    });
+    const container = await render(<AgentsPanel workspaceId="ws" taskHistory={historyWith([])} />);
+    expect(container.textContent).toContain("probe");
+    expect(container.textContent).toContain("bun run dev");
+    expect(container.textContent).not.toContain(EMPTY);
+  });
+
+  it("orders the tab like the design: current, agents, processes, history", async () => {
+    const history = taskHistory();
+    history.subagents = [{
+      id: "toolu-A", label: "Agent A: build pagination", tasks: [], completedCount: 0, totalCount: 0, status: "running",
+    }];
+    useAppStore.setState({
+      agentBackgroundTasksBySessionId: { chat: [backgroundTab()] },
+      childRuns: { [chatKey]: [childRun()] },
+      childProcesses: {
+        [chatKey]: {
+          receivedAt: Date.now(),
+          snapshot: { chat_session_id: "chat", sampled_at: 1, processes: [{ pid: 5, ppid: 1, name: "cargo" }] },
+        },
+      },
+    });
+    const container = await render(<AgentsPanel workspaceId="ws" taskHistory={history} />);
+    expect(sectionLabels(container)).toEqual([
+      "Current tasks",
+      "Agents launched from this chat",
+      "Waiting on 1 agent",
+      "Processes",
+      "Processes running under this chat",
+      "Task history",
+    ]);
   });
 });

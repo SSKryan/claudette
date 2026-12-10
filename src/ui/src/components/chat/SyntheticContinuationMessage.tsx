@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { ChevronRight } from "lucide-react";
+import { useTranslation } from "react-i18next";
+import { Icon } from "../ui";
 import styles from "./SyntheticContinuationMessage.module.css";
 
 interface SyntheticContinuationMessageProps {
@@ -15,6 +16,7 @@ interface SyntheticContinuationMessageProps {
 export function SyntheticContinuationMessage({
   body,
 }: SyntheticContinuationMessageProps) {
+  const { t } = useTranslation("chat");
   const [expanded, setExpanded] = useState(false);
   return (
     <div className={styles.container}>
@@ -33,12 +35,12 @@ export function SyntheticContinuationMessage({
       >
         <span className={styles.line} aria-hidden="true" />
         <span className={styles.label}>
-          <ChevronRight
+          <Icon name="chevron-right"
             size={14}
             className={`${styles.chevron} ${expanded ? styles.chevronOpen : ""}`}
             aria-hidden="true"
           />
-          Pre-compaction summary
+          {t("pre_compaction_summary")}
         </span>
         <span className={styles.line} aria-hidden="true" />
       </div>

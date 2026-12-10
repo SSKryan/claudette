@@ -1,28 +1,5 @@
-import type { LucideIcon } from "lucide-react";
-import {
-  BadgeDollarSign,
-  PanelLeft,
-  Terminal,
-  GitCompare,
-  Brain,
-  BookOpen,
-  Zap,
-  Square,
-  RotateCcw,
-  Palette,
-  Plus,
-  Layers,
-  Settings,
-  Wrench,
-  FolderPlus,
-  Globe,
-  Gauge,
-  Sparkles,
-  ZoomIn,
-  ZoomOut,
-  FolderOpen,
-  File,
-} from "lucide-react";
+import type { IconName } from "../ui";
+import i18n from "../../i18n";
 import type { ThemeDefinition } from "../../types/theme";
 import { getHotkeyLabel } from "../../hotkeys/display";
 import type { KeybindingMap } from "../../hotkeys/bindings";
@@ -46,7 +23,7 @@ export interface Command {
   name: string;
   description?: string;
   category: CommandCategory;
-  icon: LucideIcon;
+  icon: IconName;
   shortcut?: string;
   keywords?: string[];
   execute: () => void;
@@ -57,15 +34,16 @@ export interface EffortCommandLabels {
   codexSetReasoningEffort?: string;
 }
 
-export const CATEGORY_LABELS: Record<CommandCategory, string> = {
-  general: "General",
-  ui: "Interface",
-  agent: "Agent",
-  theme: "Theme",
-  workspace: "Workspaces",
-  navigation: "Navigation",
-  settings: "Settings",
-};
+/** i18n keys of the category headers; resolved at render time. */
+export const CATEGORY_LABELS = {
+  general: "palette_category_general",
+  ui: "palette_category_ui",
+  agent: "palette_category_agent",
+  theme: "palette_category_theme",
+  workspace: "palette_category_workspace",
+  navigation: "palette_category_navigation",
+  settings: "palette_category_settings",
+} as const satisfies Record<CommandCategory, string>;
 
 export const CATEGORY_ORDER: CommandCategory[] = [
   "general",
@@ -103,7 +81,7 @@ export function groupCommandsByCategory(
   }
   return CATEGORY_ORDER.filter((cat) => map.has(cat)).map((cat) => ({
     category: cat,
-    label: CATEGORY_LABELS[cat],
+    label: i18n.t(CATEGORY_LABELS[cat]),
     commands: map.get(cat)!,
   }));
 }
@@ -112,6 +90,9 @@ export interface CommandContext {
   // Store actions
   toggleSidebar: () => void;
   toggleTerminalPanel: () => void;
+  /** Show the selected workspace's Claudette terminal tab. Omitted while
+   *  Settings > General > Claudette terminal is off. */
+  showClaudetteTerminal?: () => void;
   toggleRightSidebar: () => void;
   toggleFuzzyFinder: () => void;
   openModal: (name: string, data?: Record<string, unknown>) => void;
@@ -171,9 +152,9 @@ export function buildThemeCommands(
   return themes.map((theme) => ({
     id: `theme:${theme.id}`,
     name: theme.name,
-    description: theme.author ? `by ${theme.author}` : theme.description,
+    description: theme.author ? i18n.t("palette_theme_by_author", { author: theme.author }) : theme.description,
     category: "theme" as const,
-    icon: Palette,
+    icon: "theme",
     keywords: ["theme", "color", "appearance", ...theme.name.toLowerCase().split(/\s+/)],
     execute: () => { applyThemeById(theme.id); close(); },
   }));
@@ -190,9 +171,9 @@ export function buildModelCommands(
   return models.map((m) => ({
     id: `model:${m.providerQualifiedId ?? m.id}`,
     name: `${m.providerLabel ? `${m.providerLabel} / ` : ""}${m.label}${m.id === selectedModel && (m.providerId ?? "anthropic") === selectedProvider ? " ✓" : ""}`,
-    description: m.extraUsage ? "Extra usage: 1M context billed at API rates" : undefined,
+    description: m.extraUsage ? i18n.t("palette_extra_usage") : undefined,
     category: "agent" as const,
-    icon: m.extraUsage ? BadgeDollarSign : Sparkles,
+    icon: m.extraUsage ? "cost" : "generate",
     keywords: ["model", ...m.label.toLowerCase().split(/\s+/)],
     execute: () => { onSelect(m.id, m.providerId ?? "anthropic"); close(); },
   }));
@@ -218,7 +199,7 @@ export function buildEffortCommands(
       name: `${level.label}${level.id === selectedEffort ? " ✓" : ""}`,
       description: `${effortLabel}: ${level.label}`,
       category: "agent" as const,
-      icon: Gauge,
+      icon: "usage",
       keywords: [
         effortLabel.toLowerCase(),
         setEffortLabel.toLowerCase(),
@@ -230,12 +211,12 @@ export function buildEffortCommands(
   }
 
   const all = [
-    { id: "auto", label: "Auto", description: "Let CLI decide" },
-    { id: "low", label: "Low", description: "Fast, minimal reasoning" },
-    { id: "medium", label: "Medium", description: "Balanced" },
-    { id: "high", label: "High", description: "Deep reasoning" },
-    { id: "xhigh", label: "Extra High", description: "Extended reasoning (Opus 4.7+, Fable 5+, Sonnet 5)" },
-    { id: "max", label: "Max", description: "Full budget" },
+    { id: "auto", label: i18n.t("palette_effort_auto"), description: i18n.t("palette_effort_auto_desc") },
+    { id: "low", label: i18n.t("palette_effort_low"), description: i18n.t("palette_effort_low_desc") },
+    { id: "medium", label: i18n.t("palette_effort_medium"), description: i18n.t("palette_effort_medium_desc") },
+    { id: "high", label: i18n.t("palette_effort_high"), description: i18n.t("palette_effort_high_desc") },
+    { id: "xhigh", label: i18n.t("palette_effort_xhigh"), description: i18n.t("palette_effort_xhigh_desc") },
+    { id: "max", label: i18n.t("palette_effort_max"), description: i18n.t("palette_effort_max_desc") },
   ];
   const levels = !isEffortSupported(selectedModel)
     ? all.filter((l) => l.id === "auto")
@@ -249,7 +230,7 @@ export function buildEffortCommands(
     name: `${l.label}${l.id === currentEffort ? " ✓" : ""}`,
     description: l.description,
     category: "agent" as const,
-    icon: Gauge,
+    icon: "usage",
     keywords: ["effort", "reasoning", l.label.toLowerCase()],
     execute: () => { onSelect(l.id); close(); },
   }));
@@ -276,7 +257,7 @@ export function buildFileCommands(
         name,
         description: dir || undefined,
         category: "navigation" as const,
-        icon: File,
+        icon: "file",
         keywords: f.path.split("/").filter(Boolean),
         execute: () => { openFile(f.path); close(); },
       };
@@ -292,86 +273,97 @@ export function buildCommands(ctx: CommandContext): Command[] {
   // -- UI --
   cmds.push({
     id: "toggle-sidebar",
-    name: "Toggle Sidebar",
+    name: i18n.t("palette_cmd_toggle_sidebar"),
     category: "ui",
-    icon: PanelLeft,
+    icon: "sidebar",
     shortcut: shortcut("global.toggle-sidebar"),
     keywords: ["panel", "left", "hide", "show"],
     execute: () => { ctx.toggleSidebar(); ctx.close(); },
   });
   cmds.push({
     id: "toggle-terminal",
-    name: "Toggle Terminal",
+    name: i18n.t("palette_cmd_toggle_terminal"),
     category: "ui",
-    icon: Terminal,
+    icon: "terminal",
     shortcut: shortcut("global.toggle-terminal-panel"),
     keywords: ["shell", "console", "pty"],
     execute: () => { ctx.toggleTerminalPanel(); ctx.close(); },
   });
+  if (ctx.selectedWorkspaceId && ctx.showClaudetteTerminal) {
+    const showClaudetteTerminal = ctx.showClaudetteTerminal;
+    cmds.push({
+      id: "show-claudette-terminal",
+      name: i18n.t("palette_cmd_show_claudette_terminal"),
+      category: "ui",
+      icon: "terminal",
+      keywords: ["setup", "provisioning", "environment", "transcript", "output"],
+      execute: () => { showClaudetteTerminal(); ctx.close(); },
+    });
+  }
   cmds.push({
     id: "toggle-changes",
-    name: "Toggle Changes Panel",
+    name: i18n.t("palette_cmd_toggle_changes"),
     category: "ui",
-    icon: GitCompare,
+    icon: "compare",
     shortcut: shortcut("global.toggle-right-sidebar"),
     keywords: ["diff", "files", "right sidebar"],
     execute: () => { ctx.toggleRightSidebar(); ctx.close(); },
   });
   cmds.push({
     id: "zoom-in",
-    name: "Zoom In",
-    description: "Increase UI font size",
+    name: i18n.t("palette_cmd_zoom_in"),
+    description: i18n.t("palette_cmd_zoom_in_desc"),
     category: "ui",
-    icon: ZoomIn,
+    icon: "zoom-in",
     shortcut: shortcut("global.increase-ui-font"),
     keywords: ["zoom", "larger", "bigger", "font", "size"],
     execute: () => { ctx.zoomIn(); ctx.close(); },
   });
   cmds.push({
     id: "zoom-out",
-    name: "Zoom Out",
-    description: "Decrease UI font size",
+    name: i18n.t("palette_cmd_zoom_out"),
+    description: i18n.t("palette_cmd_zoom_out_desc"),
     category: "ui",
-    icon: ZoomOut,
+    icon: "zoom-out",
     shortcut: shortcut("global.decrease-ui-font"),
     keywords: ["zoom", "smaller", "font", "size"],
     execute: () => { ctx.zoomOut(); ctx.close(); },
   });
   cmds.push({
     id: "reset-zoom",
-    name: "Reset Zoom",
-    description: "Reset UI font size to default (13px)",
+    name: i18n.t("palette_cmd_reset_zoom"),
+    description: i18n.t("palette_cmd_reset_zoom_desc"),
     category: "ui",
-    icon: ZoomIn,
+    icon: "zoom-in",
     keywords: ["zoom", "reset", "actual", "default", "font", "size"],
     execute: () => { ctx.resetZoom(); ctx.close(); },
   });
   cmds.push({
     id: "terminal-zoom-in",
-    name: "Terminal: Zoom In",
-    description: "Increase terminal font size",
+    name: i18n.t("palette_cmd_terminal_zoom_in"),
+    description: i18n.t("palette_cmd_terminal_zoom_in_desc"),
     category: "ui",
-    icon: ZoomIn,
+    icon: "zoom-in",
     shortcut: shortcut("global.increase-terminal-font"),
     keywords: ["terminal", "zoom", "larger", "bigger", "font", "size"],
     execute: () => { ctx.terminalZoomIn(); ctx.close(); },
   });
   cmds.push({
     id: "terminal-zoom-out",
-    name: "Terminal: Zoom Out",
-    description: "Decrease terminal font size",
+    name: i18n.t("palette_cmd_terminal_zoom_out"),
+    description: i18n.t("palette_cmd_terminal_zoom_out_desc"),
     category: "ui",
-    icon: ZoomOut,
+    icon: "zoom-out",
     shortcut: shortcut("global.decrease-terminal-font"),
     keywords: ["terminal", "zoom", "smaller", "font", "size"],
     execute: () => { ctx.terminalZoomOut(); ctx.close(); },
   });
   cmds.push({
     id: "terminal-reset-zoom",
-    name: "Terminal: Reset Zoom",
-    description: "Reset terminal font size to default (11px)",
+    name: i18n.t("palette_cmd_terminal_reset_zoom"),
+    description: i18n.t("palette_cmd_terminal_reset_zoom_desc"),
     category: "ui",
-    icon: RotateCcw,
+    icon: "reset",
     keywords: ["terminal", "zoom", "reset", "actual", "default", "font", "size"],
     execute: () => { ctx.resetTerminalZoom(); ctx.close(); },
   });
@@ -386,9 +378,9 @@ export function buildCommands(ctx: CommandContext): Command[] {
     ) {
       cmds.push({
         id: "toggle-thinking",
-        name: `${ctx.thinkingEnabled ? "Disable" : "Enable"} Thinking Mode`,
+        name: ctx.thinkingEnabled ? i18n.t("palette_cmd_disable_thinking") : i18n.t("palette_cmd_enable_thinking"),
         category: "agent",
-        icon: Brain,
+        icon: "thinking",
         keywords: ["think", "reasoning", "extended"],
         execute: () => {
           const next = !ctx.thinkingEnabled;
@@ -400,9 +392,9 @@ export function buildCommands(ctx: CommandContext): Command[] {
     }
     cmds.push({
       id: "toggle-plan",
-      name: `${ctx.planMode ? "Disable" : "Enable"} Plan Mode`,
+      name: ctx.planMode ? i18n.t("palette_cmd_disable_plan") : i18n.t("palette_cmd_enable_plan"),
       category: "agent",
-      icon: BookOpen,
+      icon: "docs",
       shortcut: shortcut("global.toggle-plan-mode"),
       keywords: ["planning", "architect"],
       execute: () => {
@@ -415,9 +407,9 @@ export function buildCommands(ctx: CommandContext): Command[] {
     if (isFastSupported(ctx.selectedModel)) {
       cmds.push({
         id: "toggle-fast",
-        name: `${ctx.fastMode ? "Disable" : "Enable"} Fast Mode`,
+        name: ctx.fastMode ? i18n.t("palette_cmd_disable_fast") : i18n.t("palette_cmd_enable_fast"),
         category: "agent",
-        icon: Zap,
+        icon: "fast",
         keywords: ["speed", "quick"],
         execute: () => {
           const next = !ctx.fastMode;
@@ -429,30 +421,30 @@ export function buildCommands(ctx: CommandContext): Command[] {
     }
     cmds.push({
       id: "change-model",
-      name: "Change Model",
-      description: `Currently: ${ctx.selectedModel}`,
+      name: i18n.t("palette_cmd_change_model"),
+      description: i18n.t("palette_cmd_currently", { value: ctx.selectedModel }),
       category: "agent",
-      icon: Sparkles,
+      icon: "generate",
       keywords: ["model", "opus", "sonnet", "haiku", "switch"],
       execute: () => { ctx.enterModelMode(); },
     });
     if (isEffortSupported(ctx.selectedModel)) {
       cmds.push({
         id: "set-effort",
-        name: "Set Effort Level",
-        description: `Currently: ${ctx.effortLevel}`,
+        name: i18n.t("palette_cmd_set_effort"),
+        description: i18n.t("palette_cmd_currently", { value: ctx.effortLevel }),
         category: "agent",
-        icon: Gauge,
+        icon: "usage",
         keywords: ["effort", "reasoning", "depth", "budget"],
         execute: () => { ctx.enterEffortMode(); },
       });
     }
     cmds.push({
       id: "stop-agent",
-      name: "Stop Agent",
-      description: "Kill the running agent process",
+      name: i18n.t("palette_cmd_stop_agent"),
+      description: i18n.t("palette_cmd_stop_agent_desc"),
       category: "agent",
-      icon: Square,
+      icon: "stop",
       keywords: ["kill", "cancel", "abort"],
       execute: () => {
         // Stop is per-session — the backend ProcessExited event flips this
@@ -465,10 +457,10 @@ export function buildCommands(ctx: CommandContext): Command[] {
     });
     cmds.push({
       id: "reset-session",
-      name: "Reset Agent Session",
-      description: "Start a fresh session",
+      name: i18n.t("palette_cmd_reset_session"),
+      description: i18n.t("palette_cmd_reset_session_desc"),
       category: "agent",
-      icon: RotateCcw,
+      icon: "reset",
       keywords: ["restart", "new", "clear"],
       execute: () => {
         ctx.resetAgentSession(sessId);
@@ -483,10 +475,10 @@ export function buildCommands(ctx: CommandContext): Command[] {
   // -- Theme (single entry → opens sub-menu) --
   cmds.push({
     id: "change-theme",
-    name: "Change Theme",
-    description: `${ctx.themes.length} themes available`,
+    name: i18n.t("palette_cmd_change_theme"),
+    description: i18n.t("palette_cmd_themes_available", { count: ctx.themes.length }),
     category: "theme",
-    icon: Palette,
+    icon: "theme",
     keywords: ["theme", "color", "appearance", "dark", "light"],
     execute: () => { ctx.enterThemeMode(); },
   });
@@ -496,23 +488,35 @@ export function buildCommands(ctx: CommandContext): Command[] {
     const repoId = ctx.currentRepoId;
     cmds.push({
       id: "create-workspace",
-      name: "Create Workspace",
-      description: "New workspace in current repository",
+      name: i18n.t("palette_cmd_create_workspace"),
+      description: i18n.t("palette_cmd_create_workspace_desc"),
       category: "workspace",
-      icon: Plus,
+      icon: "add",
       keywords: ["new", "add", "worktree"],
       execute: () => { ctx.createWorkspace(repoId); ctx.close(); },
     });
   }
 
+  cmds.push({
+    id: "new-factory",
+    name: i18n.t("create.menu", { ns: "factory" }),
+    category: "workspace",
+    icon: "workflow",
+    keywords: ["factory", "lead", "agents", "board", "tasks", "new"],
+    execute: () => {
+      ctx.openModal("createFactory", ctx.currentRepoId ? { repoId: ctx.currentRepoId } : {});
+      ctx.close();
+    },
+  });
+
   // -- Navigation --
   if (ctx.selectedWorkspaceId) {
     cmds.push({
       id: "open-file",
-      name: "Open File...",
-      description: "Browse and open a workspace file",
+      name: i18n.t("palette_cmd_open_file"),
+      description: i18n.t("palette_cmd_open_file_desc"),
       category: "navigation",
-      icon: FolderOpen,
+      icon: "folder-open",
       shortcut: shortcut("global.open-command-palette-file-mode"),
       keywords: ["file", "open", "browse", "search", "viewer", "editor"],
       execute: () => { ctx.enterFileMode(); },
@@ -520,9 +524,9 @@ export function buildCommands(ctx: CommandContext): Command[] {
   }
   cmds.push({
     id: "switch-workspace",
-    name: "Switch Workspace",
+    name: i18n.t("palette_cmd_switch_workspace"),
     category: "navigation",
-    icon: Layers,
+    icon: "layers",
     shortcut: shortcut("global.toggle-fuzzy-finder"),
     keywords: ["find", "search", "fuzzy"],
     execute: () => { ctx.close(); ctx.toggleFuzzyFinder(); },
@@ -531,36 +535,44 @@ export function buildCommands(ctx: CommandContext): Command[] {
   // -- Settings --
   cmds.push({
     id: "open-settings",
-    name: "Open Settings",
+    name: i18n.t("palette_cmd_open_settings"),
     category: "settings",
-    icon: Settings,
+    icon: "settings",
     shortcut: shortcut("global.open-settings"),
     keywords: ["preferences", "config", "options"],
     execute: () => { ctx.openSettings(); ctx.close(); },
   });
+  cmds.push({
+    id: "open-usage",
+    name: i18n.t("palette_cmd_open_usage"),
+    category: "settings",
+    icon: "usage",
+    keywords: ["usage", "limits", "quota", "plan", "codex", "antigravity", "claude"],
+    execute: () => { ctx.openModal("usage"); ctx.close(); },
+  });
   if (ctx.currentRepoId) {
     cmds.push({
       id: "repo-settings",
-      name: "Repository Settings",
+      name: i18n.t("palette_cmd_repo_settings"),
       category: "settings",
-      icon: Wrench,
+      icon: "tools",
       keywords: ["repo", "project", "config"],
       execute: () => { ctx.openSettings(`repo:${ctx.currentRepoId}`); ctx.close(); },
     });
   }
   cmds.push({
     id: "add-repository",
-    name: "Add Repository",
+    name: i18n.t("palette_cmd_add_repository"),
     category: "settings",
-    icon: FolderPlus,
+    icon: "folder-new",
     keywords: ["repo", "project", "import"],
     execute: () => { ctx.openModal("addRepo"); ctx.close(); },
   });
   cmds.push({
     id: "add-remote",
-    name: "Add Remote Server",
+    name: i18n.t("palette_cmd_add_remote"),
     category: "settings",
-    icon: Globe,
+    icon: "web",
     keywords: ["server", "remote", "connect"],
     execute: () => { ctx.openModal("addRemote"); ctx.close(); },
   });

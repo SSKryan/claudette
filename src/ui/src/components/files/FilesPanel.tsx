@@ -2,10 +2,12 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
+import { useTranslation } from "react-i18next";
 import { useAppStore } from "../../stores/useAppStore";
 import type { FileEntry } from "../../services/tauri";
 import { isPendingPlaceholderWorkspace } from "../../utils/workspaceEnvironment";
@@ -25,10 +27,12 @@ import type { DiffLayer } from "../../types/diff";
 import { FilePathContextMenu } from "./FilePathContextMenu";
 import type { FileContextTarget } from "./fileContextMenu";
 import { FileTree } from "./FileTree";
+import { filterFileEntries } from "./fileTreeFilter";
 import { useFilePathActions } from "./useFilePathActions";
 import styles from "./FilesPanel.module.css";
 
 export function FilesPanel() {
+  const { t } = useTranslation("modals");
   const selectedWorkspaceId = useAppStore((s) => s.selectedWorkspaceId);
   const workspaces = useAppStore((s) => s.workspaces);
   // Optimistic-fork / optimistic-create placeholders have no backing
@@ -71,6 +75,18 @@ export function FilesPanel() {
   const keybindings = useAppStore((s) => s.keybindings);
 
   const [entries, setEntries] = useState<FileEntry[]>([]);
+  // Files filter: narrows the tree to matching paths and shows their
+  // folders expanded, without touching the stored expansion. Cleared on
+  // workspace switch.
+  const { t: tChat } = useTranslation("chat");
+  const [filterQuery, setFilterQuery] = useState("");
+  useEffect(() => {
+    setFilterQuery("");
+  }, [selectedWorkspaceId]);
+  const filtered = useMemo(
+    () => filterFileEntries(entries, filterQuery),
+    [entries, filterQuery],
+  );
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<{
@@ -303,23 +319,44 @@ export function FilesPanel() {
   );
 
   if (!selectedWorkspaceId) {
-    return <div className={styles.empty}>No workspace selected</div>;
+    return <div className={styles.empty}>{t("files_no_workspace")}</div>;
   }
 
   return (
     <div className={styles.panel} onKeyDownCapture={handlePanelKeyDownCapture}>
       {loading ? (
-        <div className={styles.empty}>Loading…</div>
+        <div className={styles.empty}>{t("files_loading")}</div>
       ) : error && entries.length === 0 ? (
-        <div className={styles.empty}>Failed to load: {error}</div>
+        <div className={styles.empty}>{t("files_load_failed", { error })}</div>
       ) : (
         <>
           {error && (
-            <div className={styles.refreshError}>Refresh failed: {error}</div>
+            <div className={styles.refreshError}>{t("files_refresh_failed", { error })}</div>
           )}
+          <div className={styles.filter}>
+            <input
+              type="search"
+              className={styles.filterInput}
+              value={filterQuery}
+              placeholder={tChat("files_filter_placeholder")}
+              aria-label={tChat("files_filter_aria")}
+              onChange={(e) => setFilterQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape" && filterQuery) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setFilterQuery("");
+                }
+              }}
+            />
+          </div>
+          {filtered && filtered.entries.length === 0 ? (
+            <div className={styles.empty}>{tChat("files_filter_no_matches")}</div>
+          ) : (
           <FileTree
             workspaceId={selectedWorkspaceId}
-            entries={entries}
+            entries={filtered ? filtered.entries : entries}
+            expandedOverride={filtered ? filtered.expanded : null}
             activeFilePath={revealActiveFileInTree ? activeFilePath : null}
             onActivateFile={handleActivateFile}
             onActivateDiff={handleActivateDiff}
@@ -334,7 +371,9 @@ export function FilesPanel() {
                 return true;
               } catch (err) {
                 console.error("Failed to create file:", err);
-                useAppStore.getState().addToast(`Create file failed: ${String(err)}`);
+                useAppStore.getState().addToast(
+                  t("files_create_failed", { error: String(err) }),
+                );
                 return false;
               }
             }}
@@ -351,7 +390,9 @@ export function FilesPanel() {
                 return true;
               } catch (err) {
                 console.error("Failed to rename file:", err);
-                useAppStore.getState().addToast(`Rename failed: ${String(err)}`);
+                useAppStore.getState().addToast(
+                  t("files_rename_failed", { error: String(err) }),
+                );
                 return false;
               }
             }}
@@ -360,6 +401,7 @@ export function FilesPanel() {
               refocusExplorer();
             }}
           />
+          )}
         </>
       )}
       {contextMenu && (

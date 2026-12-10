@@ -18,12 +18,14 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use base64::Engine;
+use claudette::agent_backend::AgentBackendRuntimeHarness;
 use claudette::agent_mcp::bridge::Sink;
 use claudette::agent_mcp::protocol::{BridgePayload, BridgeResponse};
 use claudette::agent_mcp::tools::interaction;
 use claudette::agent_mcp::tools::send_to_user::policy;
 use claudette::db::Database;
 use claudette::model::{AgentConclusion, Attachment, AttachmentOrigin};
+use claudette::scheduling::ScheduleTarget;
 use serde::Serialize;
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager};
@@ -40,10 +42,12 @@ use crate::state::{AppState, AttentionKind, PendingPermission};
 /// workspace granularity, but the chat-surface routing path no longer reads
 /// it. Both are kept on the struct because they are NOT the same id.
 pub struct ChatBridgeSink {
+    pub generation: i64,
     pub app: AppHandle,
     pub db_path: PathBuf,
     pub workspace_id: String,
     pub chat_session_id: String,
+    pub harness: AgentBackendRuntimeHarness,
 }
 
 impl Sink for ChatBridgeSink {
@@ -56,7 +60,16 @@ impl Sink for ChatBridgeSink {
         let workspace_id = self.workspace_id.clone();
         let chat_session_id = self.chat_session_id.clone();
         Box::pin(async move {
-            handle_payload(app, db_path, workspace_id, chat_session_id, payload).await
+            handle_payload(
+                app,
+                db_path,
+                workspace_id,
+                chat_session_id,
+                self.harness,
+                self.generation,
+                payload,
+            )
+            .await
         })
     }
 }
@@ -101,14 +114,65 @@ async fn handle_payload(
     db_path: PathBuf,
     workspace_id: String,
     chat_session_id: String,
+    harness: AgentBackendRuntimeHarness,
+    generation: i64,
     payload: BridgePayload,
 ) -> BridgeResponse {
+    if let Some(refusal) = crate::commands::factory::orchestrator::scheduling_refusal(
+        &payload,
+        &db_path,
+        &chat_session_id,
+    ) {
+        return BridgeResponse::err(refusal);
+    }
     match payload {
+        payload @ (BridgePayload::DocSearch(_)
+        | BridgePayload::DocGuide
+        | BridgePayload::DocCreate(_)
+        | BridgePayload::DocEdit(_)
+        | BridgePayload::DocReplace(_)
+        | BridgePayload::DocGet(_)
+        | BridgePayload::DocVersions(_)
+        | BridgePayload::DocUpdateMeta(_)) => {
+            crate::agent_mcp_documents::handle_document_payload(
+                app,
+                db_path,
+                workspace_id,
+                chat_session_id,
+                harness,
+                payload,
+            )
+            .await
+        }
         BridgePayload::SendAttachment {
             file_path,
             media_type,
             caption,
         } => {
+            // The Claudette MCP server is now injected unconditionally so
+            // its always-on scheduling tools reach every agent (see the
+            // wiring in commands/chat/send.rs + remote_control.rs). The
+            // "Agent Attachments" plugin toggle therefore can't gate the
+            // server's mere presence anymore — it has to gate the
+            // send_to_user call itself, here. Without this check,
+            // disabling the plugin would still let attachments through,
+            // breaking the Settings contract that turning it off removes
+            // the tool. Reusing the same `is_builtin_plugin_enabled` read
+            // the system-prompt nudge already consults.
+            let db_for_gate = match Database::open(&db_path) {
+                Ok(db) => db,
+                Err(err) => {
+                    return BridgeResponse::err(format!("open db: {err}"));
+                }
+            };
+            if !claudette::agent_mcp::is_builtin_plugin_enabled(&db_for_gate, "send_to_user") {
+                return BridgeResponse::err(
+                    "The Agent Attachments plugin is disabled. Enable it in Settings → \
+                     Plugins to deliver files inline."
+                        .to_string(),
+                );
+            }
+            drop(db_for_gate);
             send_attachment(
                 app,
                 db_path,
@@ -121,6 +185,18 @@ async fn handle_payload(
             .await
         }
         BridgePayload::HookEvent { input } => {
+            if harness == AgentBackendRuntimeHarness::ClaudeCode
+                && let Some(update) =
+                    claudette::agent::subagent_tracking::claude_subagent_hook(&input)
+            {
+                crate::commands::chat::subagents::persist(
+                    &app,
+                    &db_path,
+                    &chat_session_id,
+                    generation,
+                    &update,
+                );
+            }
             let _ = app.emit(
                 "agent-hook-event",
                 AgentHookEvent {
@@ -171,6 +247,37 @@ async fn handle_payload(
             monitor_background_task(app, db_path, workspace_id, chat_session_id, task_id, until)
                 .await
         }
+        BridgePayload::ReportAgentProgress { report } => {
+            if let Err(err) = report.validate() {
+                return BridgeResponse::err(err);
+            }
+            let harness = match harness {
+                AgentBackendRuntimeHarness::ClaudeCode => "claude",
+                AgentBackendRuntimeHarness::CodexAppServer => "codex",
+                AgentBackendRuntimeHarness::AntigravityAcp => "antigravity",
+                AgentBackendRuntimeHarness::Acp => "acp",
+            };
+            let db = match Database::open(&db_path) {
+                Ok(db) => db,
+                Err(err) => return BridgeResponse::err(err.to_string()),
+            };
+            match db.report_subagent_progress(
+                &chat_session_id,
+                harness,
+                report.run_id.trim(),
+                generation,
+                report.kind.as_str(),
+                report.summary.trim(),
+            ) {
+                Ok(changed) => {
+                    if let Some(row) = changed {
+                        let _ = app.emit("subagent-run-updated", &row);
+                    }
+                    BridgeResponse::message("Progress recorded.")
+                }
+                Err(err) => BridgeResponse::err(err),
+            }
+        }
         BridgePayload::AskUser { questions } => {
             ask_user(app, workspace_id, chat_session_id, questions).await
         }
@@ -194,6 +301,25 @@ async fn handle_payload(
                 artifacts,
             )
             .await
+        }
+        // The caller is this bridge's session; tool arguments never name it.
+        BridgePayload::FactoryToolList => crate::commands::factory::proposals::add_proposal_tool(
+            crate::commands::factory::agent_tools::list(&db_path, &chat_session_id),
+            &db_path,
+            &chat_session_id,
+        ),
+        BridgePayload::FactoryTool { name, arguments } => {
+            crate::commands::factory::agent_tools::call(&app, &chat_session_id, &name, arguments)
+                .await
+        }
+        // Stores a proposal and draws its card; never starts anything.
+        BridgePayload::ProposeFactory { arguments } => {
+            crate::commands::factory::proposals::propose(
+                &app,
+                &db_path,
+                &chat_session_id,
+                arguments,
+            )
         }
     }
 }
@@ -295,6 +421,7 @@ async fn block_on_interactive(
         session.pending_permissions.insert(
             tool_use_id.clone(),
             PendingPermission {
+                child_owned: false,
                 // MCP-origin requests have no CLI control_request to answer; the
                 // request_id is unused for routing but kept stable for the
                 // notification dedup check below.
@@ -328,6 +455,14 @@ async fn block_on_interactive(
     });
     let _ = app.emit("agent-permission-prompt", &payload);
 
+    let attention_prompt =
+        claudette::factory::prompts::build_attention_prompt(&tool_use_id, tool_name, &input);
+    crate::commands::factory::orchestrator::on_attention_prompt(
+        app,
+        chat_session_id,
+        attention_prompt,
+    );
+
     // One info-level line per invocation on a dedicated target. This is the
     // unambiguous "our tool ran, not the native one" signal: native controls
     // log on `claudette::chat`, never here. Tail with
@@ -358,12 +493,22 @@ async fn block_on_interactive(
             // The reply channel was dropped (stop / reset / migrate). Clear any
             // lingering pending entry so the card doesn't stick around, then
             // tell the agent the interaction was abandoned.
-            let mut agents = state.agents.write().await;
-            if let Some(session) = agents.get_mut(chat_session_id) {
-                session.pending_permissions.remove(&tool_use_id);
-                if session.pending_permissions.is_empty() {
-                    session.reset_attention();
+            let cleared = {
+                let mut agents = state.agents.write().await;
+                if let Some(session) = agents.get_mut(chat_session_id) {
+                    session.pending_permissions.remove(&tool_use_id);
+                    if session.pending_permissions.is_empty() {
+                        session.reset_attention();
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
                 }
+            };
+            if cleared {
+                crate::commands::factory::orchestrator::on_attention_cleared(app, chat_session_id);
             }
             tracing::info!(
                 target: "claudette::agent_mcp",
@@ -413,7 +558,12 @@ fn spawn_attention_notification(
                 still_pending
             }
         };
-        if should_notify {
+        if should_notify
+            && !crate::commands::factory::notifications::should_suppress_session_notification(
+                &state.db_path,
+                &chat_session_id,
+            )
+        {
             crate::tray::notify_attention(&app, &workspace_id, kind);
         }
     });
@@ -490,9 +640,21 @@ fn schedule_wakeup(
         Ok(db) => db,
         Err(err) => return BridgeResponse::err(format!("open db: {err}")),
     };
-    match db.create_agent_wakeup(&chat_session_id, fire_at, &prompt, reason.as_deref()) {
+    // Agent-callable scheduling doesn't pin a backend — the cron inherits
+    // the global default when it fires. Backend pinning is a frontend
+    // concern (toolbar choice via `/loop` / `/schedule`); the agent itself
+    // is already running on a backend and doesn't get to choose for the
+    // fired turn.
+    match db.create_agent_wakeup(
+        &ScheduleTarget::Session(chat_session_id),
+        fire_at,
+        &prompt,
+        reason.as_deref(),
+        None,
+        None,
+    ) {
         Ok(task) => {
-            app.state::<AppState>().scheduler_notify.notify_waiters();
+            crate::commands::scheduling::notify_schedules_changed(&app);
             BridgeResponse::data(
                 format!("Scheduled wakeup {} for {}.", task.id, fire_at.to_rfc3339()),
                 serde_json::to_value(task).unwrap_or(serde_json::Value::Null),
@@ -516,14 +678,16 @@ fn create_cron(
         Err(err) => return BridgeResponse::err(format!("open db: {err}")),
     };
     match db.create_agent_cron_task(
-        &chat_session_id,
+        &ScheduleTarget::Session(chat_session_id),
         name.as_deref(),
         &cron_expr,
         &prompt,
         recurring,
+        None,
+        None,
     ) {
         Ok(task) => {
-            app.state::<AppState>().scheduler_notify.notify_waiters();
+            crate::commands::scheduling::notify_schedules_changed(&app);
             BridgeResponse::data(
                 format!(
                     "Scheduled routine {} ({}).",
@@ -571,7 +735,7 @@ fn delete_cron(
     match db.delete_agent_scheduled_task_for_chat_session(&chat_session_id, &id) {
         Ok(0) => BridgeResponse::err(format!("No scheduled routine named {id:?}")),
         Ok(n) => {
-            app.state::<AppState>().scheduler_notify.notify_waiters();
+            crate::commands::scheduling::notify_schedules_changed(&app);
             BridgeResponse::message(format!("Deleted {n} scheduled routine(s)."))
         }
         Err(err) => BridgeResponse::err(format!("delete routine: {err}")),

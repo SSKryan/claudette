@@ -2,7 +2,7 @@
 // the first-emit-wins / persist semantics for `command_line` events can
 // be tested without rendering the hook.
 
-import type { ContentBlock } from "../types/agent-events";
+import type { ContentBlock, StreamEvent } from "../types/agent-events";
 
 export interface CommandLineEvent {
   subtype: string;
@@ -74,6 +74,24 @@ export function firstApprovalDetailString(
   return null;
 }
 
+export function parseAcpApprovalOptions(
+  raw: unknown,
+): Array<{ optionId: string; label: string; kind: string }> {
+  if (!Array.isArray(raw)) return [];
+  const out: Array<{ optionId: string; label: string; kind: string }> = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const optionId = typeof rec.optionId === "string" ? rec.optionId.trim() : "";
+    const kind = typeof rec.kind === "string" ? rec.kind.trim() : "";
+    if (!optionId || !kind) continue;
+    const label =
+      typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : optionId;
+    out.push({ optionId, label, kind });
+  }
+  return out;
+}
+
 export function initialToolInputJson(input: unknown): string {
   if (input == null) return "";
   if (
@@ -104,5 +122,22 @@ export function extractAssistantMessageParts(content: ContentBlock[]): {
       return parts;
     },
     { text: "", thinking: "" },
+  );
+}
+
+/// True for assistant messages and partial stream events that Claude Code
+/// produced inside a sub-agent (`Agent`/`Task` tool), i.e. that carry a
+/// non-empty `parent_tool_use_id`. The main transcript skips them: a
+/// sub-agent's text, including its final report, belongs to the Agent
+/// widget, and letting it through renders it as the primary agent's reply
+/// and wipes the parent's in-flight streaming text. User events (tool
+/// results) are not matched; they only update tool activities by id.
+export function isSubagentTranscriptEvent(event: StreamEvent): boolean {
+  if (event.type !== "assistant" && event.type !== "stream_event") {
+    return false;
+  }
+  return (
+    typeof event.parent_tool_use_id === "string" &&
+    event.parent_tool_use_id !== ""
   );
 }

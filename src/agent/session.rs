@@ -14,9 +14,14 @@ use crate::process::sanitize_claude_subprocess_env;
 use super::AgentSettings;
 use super::args::{
     build_settings_json, build_stdin_message_with_uuid, build_steering_stdin_message,
+    is_review_session, native_scheduling_disallow, permission_mode,
 };
 use super::binary::resolve_claude_path;
-use super::environment::{apply_teammate_command_override, build_agent_command};
+use super::detached_turn::{DetachedTurnSignal, TurnOwnership};
+use super::environment::{
+    apply_artifact_opt_in, apply_hook_bridge_env, apply_teammate_command_override,
+    build_agent_command,
+};
 use super::process::{AgentEvent, TurnHandle};
 use super::types::{ControlResponsePayload, FileAttachment, StreamEvent, parse_stream_line};
 
@@ -25,6 +30,62 @@ const PERSISTENT_SESSION_IDLE_KEEPALIVE_MS: &str = "2147483647";
 const PERSISTENT_SESSION_STDIN_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(1);
 
 type PersistentStdin = Arc<tokio::sync::Mutex<tokio::process::ChildStdin>>;
+
+/// Single entry point for every event the persistent process produces.
+///
+/// It broadcasts each event and, in the same critical section, runs it
+/// through [`TurnOwnership`], which hands each turn to the sender whose
+/// prompt started it or, for turns the CLI starts by itself, to the
+/// detached-turn consumer (see [`super::detached_turn`]). Senders register
+/// under the same lock, so ownership never depends on how quickly any
+/// subscriber drains its receiver.
+struct EventRouter {
+    event_tx: tokio::sync::broadcast::Sender<AgentEvent>,
+    ownership: std::sync::Mutex<TurnOwnership>,
+    /// Present once [`PersistentSession::take_detached_turns`] was called.
+    /// Without a consumer, detached-turn signals are dropped.
+    detached_tx: std::sync::Mutex<Option<mpsc::UnboundedSender<DetachedTurnSignal>>>,
+}
+
+impl EventRouter {
+    fn new(event_tx: tokio::sync::broadcast::Sender<AgentEvent>) -> Self {
+        Self {
+            event_tx,
+            ownership: std::sync::Mutex::new(TurnOwnership::default()),
+            detached_tx: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn route(&self, event: AgentEvent) {
+        let mut ownership = self.ownership.lock().unwrap_or_else(|e| e.into_inner());
+        let signals = ownership.observe(&event);
+        let _ = self.event_tx.send(event);
+        self.deliver_detached(signals);
+    }
+
+    /// Register a prompt about to be written to stdin and return the
+    /// receiver for its turn (see [`TurnOwnership::reserve`]).
+    fn reserve(&self, user_message_uuid: &str) -> mpsc::UnboundedReceiver<AgentEvent> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut ownership = self.ownership.lock().unwrap_or_else(|e| e.into_inner());
+        ownership.reserve(user_message_uuid, tx);
+        rx
+    }
+
+    fn cancel(&self, user_message_uuid: &str) {
+        let mut ownership = self.ownership.lock().unwrap_or_else(|e| e.into_inner());
+        ownership.cancel(user_message_uuid);
+    }
+
+    fn deliver_detached(&self, signals: impl IntoIterator<Item = DetachedTurnSignal>) {
+        let detached_tx = self.detached_tx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = detached_tx.as_ref() {
+            for signal in signals {
+                let _ = tx.send(signal);
+            }
+        }
+    }
+}
 
 /// A persistent Claude CLI process that stays alive across turns.
 ///
@@ -35,7 +96,7 @@ type PersistentStdin = Arc<tokio::sync::Mutex<tokio::process::ChildStdin>>;
 pub struct PersistentSession {
     pid: u32,
     stdin: PersistentStdin,
-    event_tx: tokio::sync::broadcast::Sender<AgentEvent>,
+    router: Arc<EventRouter>,
     /// Redacted `claude …` argv captured at process spawn. Replayed into
     /// `event_tx` from inside [`send_turn`] (after the first subscribe)
     /// because `broadcast::Sender::send` silently drops messages when
@@ -77,6 +138,7 @@ impl PersistentSession {
         settings: &AgentSettings,
         ws_env: Option<&WorkspaceEnv>,
         resolved_env: Option<&crate::env_provider::ResolvedEnv>,
+        agent_identity: Option<&crate::child_run::AgentIdentity>,
     ) -> Result<Self, String> {
         let args = build_persistent_args(
             session_id,
@@ -113,19 +175,16 @@ impl PersistentSession {
         if settings.disable_1m_context {
             cmd.env("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1");
         }
-        if let Some(ref bridge) = settings.hook_bridge {
-            cmd.env(
-                crate::agent_mcp::server::ENV_SOCKET_ADDR,
-                &bridge.socket_addr,
-            );
-            cmd.env(crate::agent_mcp::server::ENV_TOKEN, &bridge.token);
-        }
+        apply_hook_bridge_env(&mut cmd, settings.hook_bridge.as_ref());
+
+        apply_artifact_opt_in(&mut cmd, settings.claude_artifact_opt_in);
 
         apply_teammate_command_override(&mut cmd, settings.team_agent_session_tabs_enabled);
 
         if let Some(env) = ws_env {
             env.apply(&mut cmd);
         }
+        crate::child_run::apply_agent_identity(&mut cmd, agent_identity);
 
         // Claude Code's headless SDK path can otherwise let the process exit
         // after a Remote Control-origin turn leaves stdin idle. Claudette owns
@@ -159,6 +218,7 @@ impl PersistentSession {
         let keep_alive_task = start_persistent_session_stdin_keep_alive(stdin.clone());
 
         let (event_tx, _) = tokio::sync::broadcast::channel::<AgentEvent>(2048);
+        let router = Arc::new(EventRouter::new(event_tx));
 
         // Capture the redacted invocation here (argv is only built once for
         // a persistent session) and replay it on the first `send_turn` —
@@ -167,7 +227,7 @@ impl PersistentSession {
             super::args::format_redacted_invocation(&invocation_program, &invocation_args);
 
         // Background stdout reader — runs for the session lifetime.
-        let tx = event_tx.clone();
+        let tx = router.clone();
         let reader_pid = pid;
         tokio::spawn(async move {
             let reader = BufReader::new(stdout);
@@ -178,7 +238,7 @@ impl PersistentSession {
                 }
                 match parse_stream_line(&line) {
                     Ok(event) => {
-                        let _ = tx.send(AgentEvent::Stream(event));
+                        tx.route(AgentEvent::Stream(event));
                     }
                     Err(e) => {
                         // Stamp the persistent CLI's PID so concurrent
@@ -201,7 +261,7 @@ impl PersistentSession {
         // stderr-only, so forward lines through the same broadcast channel the
         // per-turn receiver already consumes.
         let stderr_pid = pid;
-        let tx_stderr = event_tx.clone();
+        let tx_stderr = router.clone();
         let stderr_task = tokio::spawn(async move {
             let reader = BufReader::new(stderr);
             let mut lines = reader.lines();
@@ -214,7 +274,7 @@ impl PersistentSession {
                         line = %line,
                         "claude stderr"
                     );
-                    let _ = tx_stderr.send(AgentEvent::Stderr(line));
+                    tx_stderr.route(AgentEvent::Stderr(line));
                 }
             }
         });
@@ -222,17 +282,17 @@ impl PersistentSession {
         // Process exit watcher — broadcasts ProcessExited when the child dies.
         // Owns the child handle; the process stays alive until it exits naturally
         // (stdin closed) or is killed via stop_agent(pid).
-        let tx_exit = event_tx.clone();
+        let tx_exit = router.clone();
         tokio::spawn(async move {
             let status = child.wait().await.ok().and_then(|s| s.code());
             let _ = stderr_task.await;
-            let _ = tx_exit.send(AgentEvent::ProcessExited(status));
+            tx_exit.route(AgentEvent::ProcessExited(status));
         });
 
         Ok(Self {
             pid,
             stdin,
-            event_tx,
+            router,
             invocation_line,
             invocation_emitted: AtomicBool::new(false),
             keep_alive_task,
@@ -250,8 +310,8 @@ impl PersistentSession {
     /// Only one turn may be in flight at a time. The CLI serializes turns
     /// internally via `--input-format stream-json`, and the Tauri command
     /// layer checks `agent_status == Running` before allowing a new send.
-    /// The returned `TurnHandle` forwards events until the first `Result`
-    /// event, which marks the turn as complete.
+    /// The returned `TurnHandle` receives the events of the turn this prompt
+    /// runs in, through its `Result` (see [`super::detached_turn`]).
     pub async fn send_turn(
         &self,
         prompt: &str,
@@ -271,60 +331,46 @@ impl PersistentSession {
         attachments: &[FileAttachment],
         user_message_uuid: &str,
     ) -> Result<TurnHandle, String> {
-        // Subscribe BEFORE writing to stdin to avoid a race where a fast turn
-        // emits events before the receiver exists (broadcast doesn't replay).
-        let mut broadcast_rx = self.event_tx.subscribe();
+        // Register BEFORE writing to stdin: the router hands this prompt's
+        // turn (matched by the echoed UUID) to `turn_rx`, and nothing else.
+        let mut turn_rx = self.router.reserve(user_message_uuid);
 
-        // Replay the captured invocation now that we have a receiver. Gated
-        // by the AtomicBool so we only do the round-trip once per session;
-        // both the DB write helper and the UI's `applyCommandLineEvent` are
-        // first-emit-wins anyway, so a missed gate would be cosmetic, not
-        // correctness — but skipping is cheap.
+        // Replay the captured invocation now that a receiver is registered.
+        // Gated by the AtomicBool so we only do the round-trip once per
+        // session; both the DB write helper and the UI's
+        // `applyCommandLineEvent` are first-emit-wins anyway, so a missed gate
+        // would be cosmetic, not correctness — but skipping is cheap.
         if !self.invocation_emitted.swap(true, Ordering::Relaxed) {
             let event = AgentEvent::Stream(StreamEvent::system_command_line(
                 self.invocation_line.clone(),
             ));
-            let _ = self.event_tx.send(event);
+            self.router.route(event);
         }
 
-        self.write_user_message(build_stdin_message_with_uuid(
-            prompt,
-            attachments,
-            user_message_uuid,
-        ))
-        .await?;
+        if let Err(err) = self
+            .write_user_message(build_stdin_message_with_uuid(
+                prompt,
+                attachments,
+                user_message_uuid,
+            ))
+            .await
+        {
+            // The CLI never got the prompt: don't let the registration claim
+            // some later turn.
+            self.router.cancel(user_message_uuid);
+            return Err(err);
+        }
         let (mpsc_tx, mpsc_rx) = mpsc::channel::<AgentEvent>(128);
         tokio::spawn(async move {
-            loop {
-                match broadcast_rx.recv().await {
-                    Ok(event) => {
-                        let is_turn_end =
-                            matches!(&event, AgentEvent::Stream(StreamEvent::Result { .. }));
-                        let is_process_exit = matches!(&event, AgentEvent::ProcessExited(_));
-                        // Forward to per-turn channel.
-                        if mpsc_tx.send(event).await.is_err() {
-                            break;
-                        }
-                        if is_turn_end || is_process_exit {
-                            break;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        // Lag here means events were produced faster
-                        // than the per-turn receiver consumed them and
-                        // the broadcast buffer dropped some — directly
-                        // observable as missing tool calls or a frozen
-                        // streaming UI for the affected session.
-                        // Logging at WARN with the count makes this
-                        // diagnosable from the log file alone.
-                        tracing::warn!(
-                            target: "claudette::agent",
-                            subsystem = "persistent",
-                            dropped_events = n,
-                            "broadcast lag — per-turn receiver missed events"
-                        );
-                    }
+            // The router closes `turn_rx` after the turn's `Result` (or
+            // `ProcessExited`); stop at those too in case it lingers.
+            while let Some(event) = turn_rx.recv().await {
+                let is_turn_end = matches!(
+                    &event,
+                    AgentEvent::Stream(StreamEvent::Result { .. }) | AgentEvent::ProcessExited(_)
+                );
+                if mpsc_tx.send(event).await.is_err() || is_turn_end {
+                    break;
                 }
             }
         });
@@ -370,7 +416,33 @@ impl PersistentSession {
     /// sending a new turn. Used by session-level infrastructure that must
     /// observe SDK events emitted while no user turn receiver is active.
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<AgentEvent> {
-        self.event_tx.subscribe()
+        self.router.event_tx.subscribe()
+    }
+
+    /// Take the receiver for turns the CLI starts on its own (see
+    /// [`super::detached_turn`]). Only the first call gets it: a process has
+    /// one consumer, which persists and emits those turns.
+    pub fn take_detached_turns(&self) -> Option<mpsc::UnboundedReceiver<DetachedTurnSignal>> {
+        let mut detached_tx = self
+            .router
+            .detached_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if detached_tx.is_some() {
+            return None;
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        *detached_tx = Some(tx);
+        Some(rx)
+    }
+
+    /// How many turns this process has started on its own so far.
+    pub fn detached_turns_started(&self) -> u64 {
+        self.router
+            .ownership
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .detached_turns_started()
     }
 
     /// Write a `control_response` line to the CLI's stdin, answering a
@@ -442,7 +514,7 @@ impl PersistentSession {
         use tokio::io::AsyncWriteExt;
 
         let request_id = format!("claudette-remote-control-{}", uuid::Uuid::new_v4());
-        let mut broadcast_rx = self.event_tx.subscribe();
+        let mut broadcast_rx = self.router.event_tx.subscribe();
         let message = build_remote_control_message(&request_id, enabled);
 
         {
@@ -605,7 +677,9 @@ fn build_persistent_args(
         "stdio".to_string(),
     ];
 
-    let bypass_permissions = crate::permissions::is_bypass_tools(allowed_tools);
+    let review_session = is_review_session(settings, allowed_tools);
+    // A review session never runs in bypass mode, whatever its tool list.
+    let bypass_permissions = !review_session && crate::permissions::is_bypass_tools(allowed_tools);
 
     if is_resume {
         args.push("--resume".to_string());
@@ -633,16 +707,17 @@ fn build_persistent_args(
         args.push("--mcp-config".to_string());
         args.push(mcp_json.clone());
     }
-
-    if settings.plan_mode {
-        args.push("--permission-mode".to_string());
-        args.push("plan".to_string());
-    } else if bypass_permissions {
-        args.push("--permission-mode".to_string());
-        args.push("bypassPermissions".to_string());
+    if let Some(disallow) = native_scheduling_disallow(settings.mcp_config.as_deref()) {
+        // `=` form: the flag is variadic, so a separate value token would
+        // also swallow any positional that follows it (the prompt).
+        args.push(format!("--disallowedTools={disallow}"));
     }
 
-    if let Some(settings_json) = build_settings_json(settings) {
+    // Always explicit — see `permission_mode` for why omitting it is unsafe.
+    args.push("--permission-mode".to_string());
+    args.push(permission_mode(settings.plan_mode, bypass_permissions).to_string());
+
+    if let Some(settings_json) = build_settings_json(settings, allowed_tools) {
         args.push("--settings".to_string());
         args.push(settings_json);
     }
@@ -657,7 +732,9 @@ fn build_persistent_args(
         args.push(effort.clone());
     }
 
-    if !bypass_permissions && !allowed_tools.is_empty() {
+    // Never pass the `*` sentinel as an allowlist (a review session with it
+    // gets default mode and no pre-approved tools).
+    if !crate::permissions::is_bypass_tools(allowed_tools) && !allowed_tools.is_empty() {
         args.push("--allowedTools".to_string());
         args.push(allowed_tools.join(","));
     }
@@ -671,10 +748,26 @@ fn build_persistent_args(
         args.push(instructions.to_string());
     }
 
+    // Per-session additional directories (`/add-dir` / `@add-dir`). Skip any
+    // directory already supplied via `extra_claude_flags`.
+    for dir in &settings.additional_dirs {
+        let already_in_extra = settings
+            .extra_claude_flags
+            .iter()
+            .any(|(name, val)| name == "--add-dir" && val.as_deref() == Some(dir.as_str()));
+        if !already_in_extra {
+            args.push("--add-dir".to_string());
+            args.push(dir.clone());
+        }
+    }
+
     // Append user-toggled extra flags (Settings → Claude flags).
     // Mirrors the loop in `build_claude_args` so persistent sessions and
     // one-shot turns deliver the same argv shape.
-    for (name, value) in &settings.extra_claude_flags {
+    // A review session takes no user extra flags (fail closed).
+    for (name, value) in
+        crate::permissions::extra_flags_for_session(review_session, &settings.extra_claude_flags)
+    {
         args.push(name.clone());
         if let Some(v) = value {
             args.push(v.clone());
@@ -689,6 +782,111 @@ fn build_persistent_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stream(line: &str) -> AgentEvent {
+        AgentEvent::Stream(parse_stream_line(line).expect("valid stream line"))
+    }
+
+    /// A self-started turn reaches the detached consumer, and a prompt folded
+    /// into it mid-turn hands the rest of the turn to the sender's receiver
+    /// without the consumer also getting it.
+    #[tokio::test]
+    async fn router_delivers_self_started_turn_and_hands_off_on_send() {
+        let (event_tx, _) = tokio::sync::broadcast::channel::<AgentEvent>(64);
+        let router = EventRouter::new(event_tx);
+        let (tx, mut detached) = mpsc::unbounded_channel();
+        *router.detached_tx.lock().unwrap() = Some(tx);
+
+        router.route(stream(r#"{"type":"system","subtype":"init"}"#));
+        router.route(stream(
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"batch in"}]}}"#,
+        ));
+        let mut hosted_rx = router.reserve("u1");
+        router.route(stream(
+            r#"{"type":"user","message":{"role":"user","content":"steer"},"uuid":"u1"}"#,
+        ));
+        router.route(stream(
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"after send"}]}}"#,
+        ));
+        router.route(stream(r#"{"type":"result","subtype":"success"}"#));
+
+        let mut got = Vec::new();
+        while let Ok(signal) = detached.try_recv() {
+            got.push(match signal {
+                DetachedTurnSignal::Start => "start".to_string(),
+                DetachedTurnSignal::Event(_) => "event".to_string(),
+                DetachedTurnSignal::End(end) => format!("end:{end:?}"),
+            });
+        }
+        assert_eq!(got, ["start", "event", "event", "end:HandedOff"]);
+
+        // The sender sees the rest of the turn, from its echo through the
+        // result.
+        let mut hosted = Vec::new();
+        while let Ok(event) = hosted_rx.try_recv() {
+            hosted.push(event);
+        }
+        assert_eq!(hosted.len(), 3);
+        assert!(matches!(
+            hosted.last(),
+            Some(AgentEvent::Stream(StreamEvent::Result { .. }))
+        ));
+    }
+
+    /// The doc tools reach Claude Code through `--mcp-config` (#1089): the
+    /// one-shot and persistent launch paths hand over the same value.
+    #[test]
+    fn both_claude_launch_paths_pass_the_same_mcp_config() {
+        use crate::agent_mcp::bridge::BridgeHandle;
+        use crate::agent_mcp::launch::{ServerFeatures, merge_into_mcp_config, server_entry};
+        let handle = BridgeHandle {
+            socket_addr: "/tmp/s.sock".into(),
+            token: "t".into(),
+            hook_token: "h".into(),
+        };
+        let features = ServerFeatures {
+            interaction: false,
+            documents: true,
+        };
+        let config = merge_into_mcp_config(None, server_entry("/app", &handle, features)).unwrap();
+        let settings = AgentSettings {
+            mcp_config: Some(config.clone()),
+            ..Default::default()
+        };
+        let value_after = |args: Vec<String>| {
+            let at = args.iter().position(|a| a == "--mcp-config").unwrap();
+            args[at + 1].clone()
+        };
+        let one_shot =
+            crate::agent::build_claude_args("s", "hi", false, &[], None, &settings, false);
+        let persistent = build_persistent_args("s", false, &[], None, &settings);
+        assert_eq!(value_after(one_shot), config);
+        assert_eq!(value_after(persistent), config);
+    }
+
+    #[test]
+    fn persistent_args_hide_native_scheduling_only_with_claudette_server() {
+        let with_server = AgentSettings {
+            mcp_config: Some(
+                r#"{"mcpServers":{"claudette":{"type":"stdio","command":"x"}}}"#.to_string(),
+            ),
+            ..Default::default()
+        };
+        let args = build_persistent_args("sess-1", false, &[], None, &with_server);
+        assert!(
+            args.contains(
+                &"--disallowedTools=ScheduleWakeup,CronCreate,CronList,CronDelete".to_string()
+            ),
+            "native scheduling tools hidden: {args:?}"
+        );
+
+        let without = AgentSettings {
+            mcp_config: Some(r#"{"mcpServers":{"s":{"type":"stdio","command":"x"}}}"#.to_string()),
+            ..Default::default()
+        };
+        let args = build_persistent_args("sess-1", false, &[], None, &without);
+        assert!(!args.iter().any(|a| a.starts_with("--disallowedTools")));
+    }
 
     #[test]
     fn test_build_persistent_args_includes_input_format() {
@@ -786,6 +984,22 @@ mod tests {
     }
 
     #[test]
+    fn test_build_persistent_args_includes_additional_dirs() {
+        let settings = AgentSettings {
+            additional_dirs: vec!["/extra/a".to_string(), "/extra/b".to_string()],
+            extra_claude_flags: vec![("--add-dir".to_string(), Some("/extra/a".to_string()))],
+            ..Default::default()
+        };
+        let args = build_persistent_args("sess-1", true, &[], None, &settings);
+        let values: Vec<&str> = args
+            .windows(2)
+            .filter(|w| w[0] == "--add-dir")
+            .map(|w| w[1].as_str())
+            .collect();
+        assert_eq!(values, vec!["/extra/b", "/extra/a"]);
+    }
+
+    #[test]
     fn test_build_persistent_args_no_prompt_argument() {
         let settings = AgentSettings::default();
         let args = build_persistent_args("sess-1", false, &[], None, &settings);
@@ -866,6 +1080,34 @@ mod tests {
         assert!(args.contains(&"bypassPermissions".to_string()));
         // Should NOT have --allowedTools when bypassing.
         assert!(!args.iter().any(|a| a == "--allowedTools"));
+    }
+
+    #[test]
+    fn test_build_persistent_args_restricted_levels_pin_default_permission_mode() {
+        // Without an explicit mode the CLI would inherit the user's
+        // `permissions.defaultMode` (e.g. "auto") and widen the session.
+        let settings = AgentSettings::default();
+        for level in ["readonly", "standard"] {
+            let tools = crate::permissions::tools_for_level(level);
+            let args = build_persistent_args("sess-1", false, &tools, None, &settings);
+            let idx = args
+                .iter()
+                .position(|a| a == "--permission-mode")
+                .unwrap_or_else(|| panic!("{level}: --permission-mode missing"));
+            assert_eq!(args[idx + 1], "default", "{level}");
+        }
+    }
+
+    #[test]
+    fn test_build_persistent_args_gates_unapproved_tools_with_ask_rules() {
+        let settings = AgentSettings::default();
+        let tools = crate::permissions::tools_for_level("standard");
+        let args = build_persistent_args("sess-1", false, &tools, None, &settings);
+        let idx = args.iter().position(|a| a == "--settings").unwrap();
+        let json: serde_json::Value = serde_json::from_str(&args[idx + 1]).unwrap();
+        let ask = json["permissions"]["ask"].as_array().unwrap();
+        assert!(ask.contains(&"Bash".into()));
+        assert!(!ask.contains(&"Edit".into()));
     }
 
     #[test]
@@ -1016,6 +1258,168 @@ mod tests {
             .position(|a| a == "--permission-prompt-tool")
             .expect("--permission-prompt-tool missing in persistent args");
         assert_eq!(args.get(idx + 1).map(String::as_str), Some("stdio"));
+    }
+
+    fn persistent_level_args(level: &str) -> String {
+        let settings = AgentSettings {
+            review_session: level == "review",
+            ..AgentSettings::default()
+        };
+        build_persistent_args(
+            "sid",
+            false,
+            &crate::permissions::tools_for_level(level),
+            None,
+            &settings,
+        )
+        .join(" ")
+    }
+
+    const PERSISTENT_PREFIX: &str = "--print --output-format stream-json --input-format \
+        stream-json --replay-user-messages --verbose --include-partial-messages \
+        --permission-prompt-tool stdio --session-id sid";
+
+    /// `--settings` of a spawn that asks for every gated tool (readonly,
+    /// review) and of `standard`, which pre-approves Write and Edit.
+    const ASK_ALL: &str = r#"{"permissions":{"ask":["Bash","PowerShell","Write","Edit","MultiEdit","NotebookEdit"]}}"#;
+    const ASK_STANDARD: &str =
+        r#"{"permissions":{"ask":["Bash","PowerShell","MultiEdit","NotebookEdit"]}}"#;
+
+    /// Pins the persistent argv of the three shipped levels: the pre-`review`
+    /// argv plus the factory report tool (D33), an explicit permission mode
+    /// for every level (#1049) and the ask rules of restricted levels (#1050).
+    #[test]
+    fn existing_levels_persistent_argv_is_unchanged() {
+        assert_eq!(
+            persistent_level_args("readonly"),
+            format!(
+                "{PERSISTENT_PREFIX} --permission-mode default --settings {ASK_ALL} \
+                 --allowedTools Read,Glob,Grep,WebSearch,WebFetch,AskUserQuestion,ExitPlanMode,\
+                 mcp__claudette__report_submit"
+            )
+        );
+        assert_eq!(
+            persistent_level_args("standard"),
+            format!(
+                "{PERSISTENT_PREFIX} --permission-mode default --settings {ASK_STANDARD} \
+                 --allowedTools Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,AskUserQuestion,\
+                 ExitPlanMode,mcp__claudette__report_submit"
+            )
+        );
+        assert_eq!(
+            persistent_level_args("full"),
+            format!("{PERSISTENT_PREFIX} --permission-mode bypassPermissions")
+        );
+    }
+
+    /// End to end from the level name to the argv a `review` session spawns
+    /// with: an explicit allowlist, the stdio prompt (so off-list tools reach
+    /// Claudette's deny), and never bypass mode.
+    #[test]
+    fn review_level_spawns_with_allowlist_and_without_bypass() {
+        let tools = crate::permissions::tools_for_level("review");
+        let args = build_persistent_args("sid", false, &tools, None, &AgentSettings::default());
+        let idx = args
+            .iter()
+            .position(|a| a == "--allowedTools")
+            .expect("review must pass --allowedTools");
+        assert_eq!(
+            args[idx + 1],
+            "Read,Glob,Grep,WebSearch,WebFetch,AskUserQuestion,ExitPlanMode,\
+             Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),\
+             Bash(gh issue view:*),mcp__claudette__report_submit"
+        );
+        assert!(!args.iter().any(|a| a == "bypassPermissions"));
+        assert!(args.iter().any(|a| a == "--permission-prompt-tool"));
+        let mode = args
+            .iter()
+            .position(|a| a == "--permission-mode")
+            .expect("review must pin --permission-mode");
+        assert_eq!(args[mode + 1], "default");
+    }
+
+    /// Mirror of the one-shot test: the explicit `review_session` flag alone
+    /// protects the persistent argv when the tool list is not the review list.
+    #[test]
+    fn review_session_flag_alone_keeps_persistent_protections() {
+        for tools in [
+            vec!["Read".to_string(), "mcp__claudette__extra".to_string()],
+            vec!["*".to_string()],
+        ] {
+            let settings = AgentSettings {
+                extra_claude_flags: vec![
+                    (
+                        "--debug".into(),
+                        Some(crate::permissions::SKIP_PERMISSIONS_FLAG.into()),
+                    ),
+                    ("--add-dir".into(), Some("/x".into())),
+                ],
+                review_session: true,
+                ..AgentSettings::default()
+            };
+            let argv = build_persistent_args("sid", false, &tools, None, &settings);
+            let joined = argv.join(" ");
+            assert!(joined.contains("--permission-mode default"), "{joined}");
+            assert_eq!(joined.matches("--permission-mode").count(), 1, "{joined}");
+            assert!(!joined.contains("bypassPermissions"), "{joined}");
+            assert!(!argv.iter().any(|a| a == "*"), "{joined}");
+            assert!(
+                !argv.iter().any(|a| a == "--debug" || a == "--add-dir"),
+                "{joined}"
+            );
+            // Every gated tool asks, even with the bypass sentinel.
+            assert!(
+                joined.contains(&format!("--settings {ASK_ALL}")),
+                "{joined}"
+            );
+        }
+    }
+
+    /// A review session takes no user extra flags, including a blocked flag
+    /// smuggled in as another flag's value; `full` keeps them all.
+    #[test]
+    fn review_persistent_argv_takes_no_extra_flags() {
+        let flags: Vec<(String, Option<String>)> = vec![
+            (
+                "--debug".into(),
+                Some(crate::permissions::SKIP_PERMISSIONS_FLAG.into()),
+            ),
+            ("--permission-mode".into(), Some("bypassPermissions".into())),
+            ("--add-dir".into(), Some("/x".into())),
+        ];
+        let build = |level: &str| {
+            let settings = AgentSettings {
+                extra_claude_flags: flags.clone(),
+                review_session: level == "review",
+                ..AgentSettings::default()
+            };
+            build_persistent_args(
+                "sid",
+                false,
+                &crate::permissions::tools_for_level(level),
+                None,
+                &settings,
+            )
+        };
+        assert_eq!(
+            build("review").join(" "),
+            format!(
+                "{PERSISTENT_PREFIX} --permission-mode default --settings {ASK_ALL} \
+                 --allowedTools Read,Glob,Grep,WebSearch,WebFetch,AskUserQuestion,ExitPlanMode,\
+                 Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),\
+                 Bash(gh issue view:*),mcp__claudette__report_submit"
+            )
+        );
+        let full = build("full");
+        for kept in [
+            "--debug",
+            crate::permissions::SKIP_PERMISSIONS_FLAG,
+            "bypassPermissions",
+            "--add-dir",
+            "/x",
+        ] {
+            assert!(full.iter().any(|a| a == kept), "{kept} missing in {full:?}");
+        }
     }
 
     #[test]

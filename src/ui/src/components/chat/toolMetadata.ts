@@ -1,3 +1,5 @@
+import i18n from "../../i18n";
+import { parseToolInput } from "../../utils/toolInput";
 /**
  * Per-tool display metadata: which input field carries the "primary
  * content" worth surfacing in the chat tool-call row, and what
@@ -66,8 +68,13 @@ export const TOOL_METADATA: Readonly<Record<string, ToolDisplayMeta>> = {
   Agent: { contentField: "description" },
   Skill: { contentField: "skill" },
   AskUserQuestion: { contentField: "question" },
+  ask_question: { contentField: "questions" },
   TodoWrite: { contentField: "todos" }, // array; renderer falls back to count
   update_plan: { contentField: "plan" }, // array; renderer falls back to count
+  update_steps: { contentField: "steps" }, // array; renderer falls back to count
+  invoke_subagent: { contentField: "Role" },
+  run_workflow: { contentField: "Description" },
+  search_web: { contentField: "query" },
   ToolSearch: { contentField: "query" },
   CronCreate: { contentField: "schedule" },
 
@@ -218,16 +225,8 @@ export function resolveToolSummary(
   toolName: string,
   inputJson: string,
 ): ResolvedToolDisplay {
-  let input: unknown;
-  try {
-    input = JSON.parse(inputJson);
-  } catch {
-    return EMPTY_DISPLAY;
-  }
-  if (!input || typeof input !== "object" || Array.isArray(input)) {
-    return EMPTY_DISPLAY;
-  }
-  const record = input as Record<string, unknown>;
+  const record = parseToolInput(inputJson);
+  if (!record) return EMPTY_DISPLAY;
 
   // Layer 1: exact-name registry.
   const exact = TOOL_METADATA[toolName];
@@ -282,9 +281,9 @@ function displayFromField(
   // Arrays/objects: special-case `todos` (count) and arrays-of-strings;
   // otherwise JSON-stringify so the summary is at least informative.
   if (Array.isArray(raw)) {
-    if (field === "todos") {
+    if (field === "todos" || field === "steps") {
       return {
-        summary: `${raw.length} item${raw.length !== 1 ? "s" : ""}`,
+        summary: i18n.t("chat:tool_todos_items", { count: raw.length }),
         lang: null,
         fullContent: safeStringify(raw),
       };

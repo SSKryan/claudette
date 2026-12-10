@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use claudette::agent::resolve_codex_path;
+use claudette::agent::{resolve_agy_path, resolve_codex_path};
 use claudette::agent_backend::{AgentBackendConfig, AgentBackendRuntimeHarness};
 use claudette::db::Database;
 use claudette::env_provider::ResolvedEnv;
@@ -20,6 +20,7 @@ use claudette::plugin_runtime::host_api::WorkspaceInfo;
 use crate::state::AppState;
 
 const CODEX_LOGIN_COMPLETE_EVENT: &str = "codex://login-complete";
+const ANTIGRAVITY_LOGIN_COMPLETE_EVENT: &str = "antigravity://login-complete";
 
 #[derive(Clone, Serialize)]
 struct CodexLoginComplete {
@@ -27,34 +28,44 @@ struct CodexLoginComplete {
     error: Option<String>,
 }
 
+mod antigravity_gate;
+mod api_protocol;
 mod auto_detect;
 mod codex_auth;
 mod codex_gate;
 mod config;
 mod discovery;
+mod endpoint_label;
 mod gateway;
 mod gateway_translate;
+mod harness;
 mod runtime_dispatch;
 
 pub use gateway::BackendGateway;
-pub use runtime_dispatch::{resolve_backend_request_defaults, resolve_backend_runtime};
+pub(crate) use harness::{agent_identity, lacks_slash_commands};
+pub use runtime_dispatch::{
+    backend_kind_for_id, resolve_backend_request_defaults, resolve_backend_runtime,
+};
 
+pub(crate) use codex_gate::provider_gates;
+
+use antigravity_gate::{apply_detected_first_class_gates, resolve_gated_backend_list_default};
 use auto_detect::{
-    apply_backend_auto_detections, backend_auto_detect_disabled,
-    persist_backend_auto_detect_opt_out, probe_codex_backend, probe_model_discovery_backend,
-    should_probe_backend_auto_detection, skipped_backend_auto_detection,
+    apply_backend_auto_detections, persist_backend_auto_detect_opt_out, probe_antigravity_backend,
+    probe_codex_backend, probe_model_discovery_backend, should_probe_backend_auto_detection,
+    skipped_backend_auto_detection,
 };
 use codex_gate::{
-    LEGACY_NATIVE_CODEX_SETTING_KEY, NATIVE_CODEX_BACKEND_ID, NATIVE_CODEX_SETTING_KEY,
-    ensure_backend_allowed_by_gate, ensure_backend_id_allowed_by_gate, ensure_native_codex_enabled,
+    NATIVE_CODEX_BACKEND_ID, ensure_backend_allowed_by_gate, ensure_backend_id_allowed_by_gate,
+    ensure_native_codex_enabled,
 };
 pub use config::{BackendListResponse, BackendSecretUpdate, BackendStatus};
 use config::{
-    SECRET_BUCKET, apply_discovered_models, canonical_backend_id, find_backend,
-    load_backend_configs, load_backend_configs_tolerant, normalize_backend,
-    purge_retired_backend_settings, resolve_backend_list_default, save_backend_configs,
+    SECRET_BUCKET, apply_discovered_models, find_backend, load_backend_configs,
+    load_backend_configs_tolerant, normalize_backend, purge_retired_backend_settings,
+    save_backend_configs,
 };
-use discovery::{codex_cli_command, discover_models, test_backend_connectivity};
+use discovery::{agy_cli_command, codex_cli_command, discover_models, test_backend_connectivity};
 
 /// Read the stored secret (typically an API key / bearer token) for a
 /// configured agent backend. Returns `Ok(None)` when nothing is stored
@@ -77,8 +88,12 @@ pub async fn list_agent_backends(
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| "anthropic".to_string());
     let mut loaded = load_backend_configs_tolerant(&db)?;
-    let default_backend_id =
-        resolve_backend_list_default(&loaded.backends, &mut loaded.warnings, stored_default);
+    let default_backend_id = resolve_gated_backend_list_default(
+        &db,
+        &loaded.backends,
+        &mut loaded.warnings,
+        stored_default,
+    )?;
     Ok(BackendListResponse {
         backends: loaded.backends,
         default_backend_id,
@@ -100,10 +115,15 @@ pub async fn auto_detect_agent_backends(
         .iter()
         .find(|backend| backend.id == "ollama")
         .cloned();
+    let antigravity = backends
+        .iter()
+        .find(|backend| backend.id == "antigravity")
+        .cloned();
     let probe_codex = should_probe_backend_auto_detection(&db, NATIVE_CODEX_BACKEND_ID)?;
     let probe_ollama = should_probe_backend_auto_detection(&db, "ollama")?;
+    let probe_antigravity = should_probe_backend_auto_detection(&db, "antigravity")?;
 
-    let (codex_detection, ollama_detection) = tokio::join!(
+    let (codex_detection, ollama_detection, antigravity_detection) = tokio::join!(
         async move {
             if probe_codex {
                 probe_codex_backend(codex).await
@@ -118,16 +138,16 @@ pub async fn auto_detect_agent_backends(
                 skipped_backend_auto_detection("ollama")
             }
         },
+        async move {
+            if probe_antigravity {
+                probe_antigravity_backend(antigravity).await
+            } else {
+                skipped_backend_auto_detection("antigravity")
+            }
+        },
     );
-    let mut detections = vec![codex_detection, ollama_detection];
-    if detections.iter().any(|detection| {
-        canonical_backend_id(&detection.backend_id) == NATIVE_CODEX_BACKEND_ID && detection.detected
-    }) && !backend_auto_detect_disabled(&db, NATIVE_CODEX_BACKEND_ID)?
-    {
-        db.set_app_setting(NATIVE_CODEX_SETTING_KEY, "true")
-            .map_err(|e| e.to_string())?;
-        db.set_app_setting(LEGACY_NATIVE_CODEX_SETTING_KEY, "true")
-            .map_err(|e| e.to_string())?;
+    let mut detections = vec![codex_detection, ollama_detection, antigravity_detection];
+    if apply_detected_first_class_gates(&db, &detections)? {
         backends = load_backend_configs(&db)?;
     }
     let (changed, mut warnings) = apply_backend_auto_detections(&db, &mut backends, &detections)?;
@@ -146,8 +166,12 @@ pub async fn auto_detect_agent_backends(
         .get_app_setting("default_agent_backend")
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| "anthropic".to_string());
-    let default_backend_id =
-        resolve_backend_list_default(&loaded.backends, &mut loaded.warnings, stored_default);
+    let default_backend_id = resolve_gated_backend_list_default(
+        &db,
+        &loaded.backends,
+        &mut loaded.warnings,
+        stored_default,
+    )?;
 
     Ok(BackendListResponse {
         backends: loaded.backends,
@@ -165,10 +189,15 @@ pub async fn save_agent_backend(
         return Err("The built-in Claude Code backend cannot be overwritten".to_string());
     }
     let db = Database::open(&state.db_path).map_err(|e| e.to_string())?;
-    let backend = normalize_backend(backend);
+    let mut backend = normalize_backend(backend);
     ensure_backend_allowed_by_gate(&db, &backend)?;
     persist_backend_auto_detect_opt_out(&db, &backend)?;
     let mut backends = load_backend_configs(&db)?;
+    api_protocol::carry_detected_api_protocol(
+        backends.iter().find(|b| b.id == backend.id),
+        &mut backend,
+    );
+    endpoint_label::follow_base_url(backends.iter().find(|b| b.id == backend.id), &mut backend);
     if let Some(existing) = backends.iter_mut().find(|b| b.id == backend.id) {
         *existing = backend;
     } else {
@@ -227,6 +256,7 @@ pub async fn delete_agent_backend(
             | "codex-subscription"
             | "codex"
             | "experimental-codex"
+            | "antigravity"
     ) {
         return Err("Built-in backends can be disabled but not deleted".to_string());
     }
@@ -263,6 +293,7 @@ pub async fn refresh_agent_backend_models(
     ensure_backend_allowed_by_gate(&db, &backends[idx])?;
     let discovered = discover_models(&backends[idx]).await?;
     apply_discovered_models(&mut backends[idx], discovered);
+    api_protocol::refresh_detected_api_protocol(&mut backends[idx]).await;
     save_backend_configs(&db, &backends)?;
     load_backend_configs(&db)
 }
@@ -282,6 +313,15 @@ pub async fn test_agent_backend(
         if let Some(idx) = backends.iter().position(|item| item.id == backend_id) {
             let discovered = discover_models(&backends[idx]).await?;
             apply_discovered_models(&mut backends[idx], discovered);
+            if api_protocol::refresh_detected_api_protocol(&mut backends[idx]).await {
+                // Listing models is often public, so it proves nothing
+                // about the key; the endpoint's own refusal does.
+                status.ok = false;
+                status.message = format!(
+                    "{} rejected the API key. Check the key and test again.",
+                    backends[idx].label
+                );
+            }
             save_backend_configs(&db, &backends)?;
             status.backends = Some(load_backend_configs(&db)?);
         }
@@ -423,6 +463,108 @@ pub async fn launch_codex_login(
     Ok(())
 }
 
+#[tauri::command]
+pub async fn launch_antigravity_login(
+    workspace_id: Option<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let agy_path = resolve_agy_path().await;
+    let workspace_env = resolve_codex_login_workspace_env(&state, workspace_id.as_deref()).await?;
+    let mut command = agy_cli_command(agy_path);
+    command.args(["acp", "--login"]);
+    apply_resolved_env_to_codex_login(&mut command, workspace_env.as_ref());
+    let mut child = command.spawn().map_err(|e| {
+        claudette::missing_cli::map_spawn_err(&e, "agy", || {
+            format!("Failed to launch `agy acp --login`: {e}")
+        })
+    })?;
+
+    tokio::spawn(async move {
+        let status = child.wait().await;
+        let success = match status.as_ref() {
+            Ok(s) if s.success() => true,
+            Ok(s) => {
+                tracing::info!(
+                    target: "claudette::agent",
+                    code = ?s.code(),
+                    "`agy acp --login` exited non-zero; skipping Antigravity session sweep"
+                );
+                let _ = app.emit(
+                    ANTIGRAVITY_LOGIN_COMPLETE_EVENT,
+                    CodexLoginComplete {
+                        success: false,
+                        error: Some(format!("`agy acp --login` exited with {s}")),
+                    },
+                );
+                false
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "claudette::agent",
+                    error = %err,
+                    "failed to wait for `agy acp --login` child; skipping Antigravity session sweep"
+                );
+                let _ = app.emit(
+                    ANTIGRAVITY_LOGIN_COMPLETE_EVENT,
+                    CodexLoginComplete {
+                        success: false,
+                        error: Some(format!("Failed to wait on `agy acp --login`: {err}")),
+                    },
+                );
+                false
+            }
+        };
+        if !success {
+            return;
+        }
+        claudette::usage::antigravity_account::clear_sign_in_hold();
+        let state = app.state::<AppState>();
+        *state.antigravity_usage_cache.write().await = None;
+        let stale_pids: Vec<(String, u32)> = {
+            let mut agents = state.agents.write().await;
+            let mut collected = Vec::new();
+            for (chat_session_id, session_state) in agents.iter_mut() {
+                let agy_pid = session_state.persistent_session.as_ref().and_then(|s| {
+                    (s.kind() == claudette::agent::AgentHarnessKind::AntigravityAcp)
+                        .then(|| s.pid())
+                });
+                if let Some(pid) = agy_pid {
+                    tracing::info!(
+                        target: "claudette::agent",
+                        chat_session_id = %chat_session_id,
+                        pid,
+                        "dropping Antigravity persistent session after successful `agy acp --login`"
+                    );
+                    session_state.persistent_session = None;
+                    session_state.active_pid = None;
+                    collected.push((chat_session_id.clone(), pid));
+                }
+            }
+            collected
+        };
+        for (chat_session_id, pid) in stale_pids {
+            if let Err(err) = claudette::agent::stop_agent_graceful(pid).await {
+                tracing::warn!(
+                    target: "claudette::agent",
+                    chat_session_id = %chat_session_id,
+                    pid,
+                    error = %err,
+                    "failed to stop stale agy acp process after login"
+                );
+            }
+        }
+        let _ = app.emit(
+            ANTIGRAVITY_LOGIN_COMPLETE_EVENT,
+            CodexLoginComplete {
+                success: true,
+                error: None,
+            },
+        );
+    });
+    Ok(())
+}
+
 struct CodexLoginWorkspaceEnv {
     worktree: PathBuf,
     resolved: ResolvedEnv,
@@ -548,15 +690,18 @@ mod tests {
     use super::auto_detect::{
         BackendAutoDetection, auto_detect_disabled_key, codex_startup_models,
     };
-    use super::codex_gate::{FIRST_CLASS_BACKENDS_PROMOTION_KEY, LEGACY_NATIVE_CODEX_BACKEND_ID};
+    use super::codex_gate::{
+        FIRST_CLASS_BACKENDS_PROMOTION_KEY, LEGACY_NATIVE_CODEX_BACKEND_ID,
+        LEGACY_NATIVE_CODEX_SETTING_KEY, NATIVE_CODEX_SETTING_KEY,
+    };
     use super::config::{
-        SETTINGS_KEY, backend_kind_hash_key, read_unknown_passthrough, runtime_hash,
-        select_backend_for_request,
+        SETTINGS_KEY, backend_kind_hash_key, read_unknown_passthrough,
+        resolve_backend_list_default, runtime_hash, select_backend_for_request,
     };
     use super::discovery::{
         codex_models_from_debug_catalog, codex_native_models_from_app_server,
-        ensure_codex_native_authenticated, filter_openai_models, models_from_openai_shape,
-        openai_api_url,
+        ensure_codex_native_authenticated, filter_openai_models, is_official_openai_base,
+        models_from_openai_shape, openai_api_url,
     };
     use super::gateway::{
         anthropic_sse_body, gateway_auth_matches, gateway_route_requires_auth, route_path,
@@ -645,6 +790,7 @@ mod tests {
             created_at: "2026-05-22T00:00:00.000Z".to_string(),
             sort_order: 0,
             input_values: None,
+            sleeping: false,
         };
 
         assert_eq!(codex_login_worktree_path(&workspace), None);
@@ -909,10 +1055,10 @@ mod tests {
                 .iter()
                 .map(|model| model.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["gpt-5.4", "gpt-5.3-codex"]
+            vec!["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna"]
         );
         assert!(models.iter().all(|model| model.discovered));
-        assert_eq!(models[0].label, "gpt-5.4");
+        assert_eq!(models[0].label, "gpt-6.2-sol");
         assert_eq!(
             models[0].context_window_tokens,
             backend.context_window_default
@@ -1483,7 +1629,7 @@ mod tests {
                 .expect("legacy codex request should resolve");
 
         assert_eq!(backend_id.as_deref(), Some("codex"));
-        assert_eq!(resolved_model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(resolved_model.as_deref(), Some("gpt-6.2-sol"));
     }
 
     #[test]
@@ -1943,6 +2089,61 @@ mod tests {
     }
 
     #[test]
+    fn claude_code_selection_is_not_hijacked_by_an_endpoint_listing_the_same_model() {
+        // Regression (#1054): once the OpenAI API card listed every model a
+        // compatible endpoint reports, an endpoint proxying Claude put
+        // `claude-fable-5-2` in its list. Picking Fable 5.2 under Claude Code
+        // sends backend "anthropic", and the model-id inference moved the
+        // session onto the OpenAI card's gateway.
+        let anthropic = AgentBackendConfig::builtin_anthropic();
+        let mut openai = AgentBackendConfig::builtin_openai_api();
+        openai.enabled = true;
+        openai.default_model = Some("opus".to_string());
+        openai.discovered_models = vec![
+            model("claude-fable-5-2"),
+            model("claude-opus-5[1m]"),
+            model("sonnet"),
+            model("glm-5.3"),
+        ];
+        let backends = vec![anthropic, openai];
+        let select = |backend: Option<&str>, model: &str, default: Option<&str>| {
+            select_backend_for_request(&backends, backend, Some(model), default)
+                .expect("a backend resolves")
+                .id
+        };
+
+        // An explicit Claude Code choice always stays on Anthropic, even
+        // when the endpoint is the default backend.
+        for id in ["claude-fable-5-2", "claude-opus-5[1m]", "sonnet", "opus"] {
+            assert_eq!(select(Some("anthropic"), id, None), "anthropic", "{id}");
+            assert_eq!(
+                select(Some("anthropic"), id, Some("openai-api")),
+                "anthropic",
+                "{id} with the endpoint as default backend",
+            );
+        }
+        // An explicit choice of the endpoint still reaches the endpoint.
+        assert_eq!(
+            select(Some("openai-api"), "claude-fable-5-2", None),
+            "openai-api"
+        );
+        // No backend named: a Claude Code model is Anthropic's unless the
+        // user made the endpoint their default backend.
+        assert_eq!(select(None, "claude-fable-5-2", None), "anthropic");
+        assert_eq!(
+            select(None, "claude-fable-5-2", Some("anthropic")),
+            "anthropic"
+        );
+        assert_eq!(
+            select(None, "claude-fable-5-2", Some("openai-api")),
+            "openai-api"
+        );
+        // Models Claude Code does not own keep inferring as before.
+        assert_eq!(select(Some("anthropic"), "glm-5.3", None), "openai-api");
+        assert_eq!(select(None, "glm-5.3", None), "openai-api");
+    }
+
+    #[test]
     fn backend_defaults_resolve_openai_default_model_for_empty_request() {
         let db = Database::open_in_memory().expect("test db should open");
         db.set_app_setting("alternative_backends_enabled", "true")
@@ -2175,7 +2376,7 @@ mod tests {
             }),
             400_000,
         );
-        let ids = filter_openai_models(models)
+        let ids = filter_openai_models(models, true)
             .into_iter()
             .map(|model| model.id)
             .collect::<Vec<_>>();
@@ -2183,10 +2384,158 @@ mod tests {
     }
 
     #[test]
-    fn built_in_discovery_backends_do_not_keep_manual_model_seeds() {
+    fn openai_compatible_endpoint_keeps_other_vendors_models() {
+        // Regression: a custom base URL used to be filtered with OpenAI's own
+        // `gpt-`/`o*`/`codex` prefix allowlist, hiding every other vendor's
+        // model the endpoint served.
+        let models = models_from_openai_shape(
+            &json!({
+                "data": [
+                    {"id": "gpt-5.5"},
+                    {"id": "claude-sonnet-4-5"},
+                    {"id": "deepseek/deepseek-chat"},
+                    {"id": "moonshotai/kimi-k2"},
+                    {"id": "x-ai/grok-4"},
+                    {"id": "x-ai/grok-4"},
+                    {"id": "perplexity/sonar-deep-research"},
+                    {"id": "text-embedding-3-large"},
+                    {"id": "nomic-embed-text"},
+                    {"id": "whisper-1"},
+                    {"id": "cohere/rerank-v3.5"},
+                    {"id": "gpt-image-1"}
+                ]
+            }),
+            400_000,
+        );
+        let ids = filter_openai_models(models, false)
+            .into_iter()
+            .map(|model| model.id)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            vec![
+                "claude-sonnet-4-5",
+                "deepseek/deepseek-chat",
+                "gpt-5.5",
+                "moonshotai/kimi-k2",
+                "perplexity/sonar-deep-research",
+                "x-ai/grok-4",
+            ]
+        );
+    }
+
+    #[test]
+    fn only_api_openai_com_counts_as_the_official_openai_base() {
+        assert!(is_official_openai_base(None));
+        assert!(is_official_openai_base(Some("")));
+        assert!(is_official_openai_base(Some("https://api.openai.com")));
+        assert!(is_official_openai_base(Some("https://API.OpenAI.com/v1/")));
+
+        assert!(!is_official_openai_base(Some("https://example.com/v1")));
+        assert!(!is_official_openai_base(Some(
+            "https://openrouter.ai/api/v1"
+        )));
+        assert!(!is_official_openai_base(Some("http://localhost:4000")));
+        // A host that merely contains the official name is still a proxy.
+        assert!(!is_official_openai_base(Some(
+            "https://api.openai.com.example.com/v1"
+        )));
+        assert!(!is_official_openai_base(Some("example.com/v1")));
+    }
+
+    #[test]
+    fn openai_shape_uses_the_context_window_an_endpoint_reports() {
+        let models = models_from_openai_shape(
+            &json!({
+                "data": [
+                    {"id": "plain"},
+                    {"id": "openrouter-style", "context_length": 128_000},
+                    {"id": "groq-style", "context_window": 131_072},
+                    {"id": "vllm-style", "max_model_len": 32_768},
+                    {"id": "zero", "context_length": 0},
+                    {"id": "not-a-number", "context_length": "big"}
+                ]
+            }),
+            400_000,
+        );
+        let windows = models
+            .iter()
+            .map(|model| (model.id.as_str(), model.context_window_tokens))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            windows,
+            vec![
+                ("plain", 400_000),
+                ("openrouter-style", 128_000),
+                ("groq-style", 131_072),
+                ("vllm-style", 32_768),
+                ("zero", 400_000),
+                ("not-a-number", 400_000),
+            ]
+        );
+    }
+
+    #[test]
+    fn openai_api_keeps_custom_model_ids_across_normalize_and_discovery() {
+        // The OpenAI API card accepts custom model ids for compatible
+        // endpoints whose `/v1/models` is incomplete. They used to be wiped
+        // on every load and every refresh.
         let mut openai = AgentBackendConfig::builtin_openai_api();
-        openai.manual_models = vec![model("any-future-model")];
-        let normalized = normalize_backend(openai);
+        openai.manual_models = vec![model("team-private-model"), model("gpt-5.5")];
+        let mut openai = normalize_backend(openai);
+        assert_eq!(openai.manual_models.len(), 2);
+
+        apply_discovered_models(&mut openai, vec![model("gpt-5.5"), model("gpt-5.4")]);
+        assert_eq!(
+            openai
+                .manual_models
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["team-private-model"],
+            "a custom id the endpoint now reports is dropped; the rest survive",
+        );
+        assert_eq!(openai.discovered_models.len(), 2);
+
+        // A custom id may be the card's default model and must stay it.
+        openai.default_model = Some("team-private-model".to_string());
+        apply_discovered_models(&mut openai, vec![model("gpt-5.5")]);
+        assert_eq!(openai.default_model.as_deref(), Some("team-private-model"));
+    }
+
+    #[test]
+    fn discovery_defaults_to_the_first_model_left_in_the_picker() {
+        let mut openai = AgentBackendConfig::builtin_openai_api();
+        openai.hidden_models = vec!["abliterated-flash".to_string(), "auto".to_string()];
+        apply_discovered_models(
+            &mut openai,
+            vec![
+                model("abliterated-flash"),
+                model("auto"),
+                model("claude-opus-5"),
+            ],
+        );
+        assert_eq!(openai.default_model.as_deref(), Some("claude-opus-5"));
+
+        // With every model unchecked there is nothing better than the first.
+        let mut all_hidden = AgentBackendConfig::builtin_openai_api();
+        all_hidden.hidden_models = vec!["a".to_string(), "b".to_string()];
+        apply_discovered_models(&mut all_hidden, vec![model("a"), model("b")]);
+        assert_eq!(all_hidden.default_model.as_deref(), Some("a"));
+
+        // An existing, still-reported default is never moved.
+        let mut kept = AgentBackendConfig::builtin_openai_api();
+        kept.default_model = Some("b".to_string());
+        kept.hidden_models = vec!["b".to_string()];
+        apply_discovered_models(&mut kept, vec![model("a"), model("b")]);
+        assert_eq!(kept.default_model.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn built_in_discovery_backends_do_not_keep_manual_model_seeds() {
+        let mut codex = AgentBackendConfig::builtin_codex_subscription();
+        codex.manual_models = vec![model("any-future-model")];
+        let normalized = normalize_backend(codex);
         assert!(normalized.manual_models.is_empty());
 
         let mut custom = AgentBackendConfig::builtin_openai_api();
@@ -2550,7 +2899,7 @@ data: [DONE]
 
     #[test]
     fn apply_discovered_models_clears_manual_for_ollama_card() {
-        // Auto-detected backends (Ollama, cloud OpenAI, Codex)
+        // Auto-detected backends (Ollama, Codex, Antigravity)
         // replace manual entries on a successful discovery pass so the
         // picker mirrors the server's live model list.
         let mut ollama = AgentBackendConfig::builtin_ollama();
@@ -2578,6 +2927,16 @@ data: [DONE]
         let backend = AgentBackendConfig::builtin_codex_native();
         let runtime = build_codex_app_server_runtime(&backend, Some("gpt-5.4"));
         assert_eq!(runtime.harness, AgentBackendRuntimeHarness::CodexAppServer);
+        assert!(runtime.env.is_empty());
+        assert!(!runtime.hash.is_empty());
+    }
+
+    #[test]
+    fn build_antigravity_acp_runtime_uses_empty_env() {
+        let backend = AgentBackendConfig::builtin_antigravity();
+        let runtime =
+            super::runtime_dispatch::build_antigravity_acp_runtime(&backend, Some("gemini-4-neon"));
+        assert_eq!(runtime.harness, AgentBackendRuntimeHarness::AntigravityAcp);
         assert!(runtime.env.is_empty());
         assert!(!runtime.hash.is_empty());
     }

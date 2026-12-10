@@ -3,8 +3,7 @@
 //! Mirrors the pattern in `interactive_controls.rs`: build a real
 //! [`ServerState`] over a tempdir, set up a real on-disk git repo,
 //! drive the workspace through `ops::workspace::{create, archive}`, then
-//! exercise `handle_restore_workspace` directly so we don't have to
-//! stand up a TLS WebSocket Writer.
+//! exercise `handle_restore_workspace` directly.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -108,6 +107,8 @@ async fn restore_workspace_recreates_worktree_for_archived() {
             name: "feature",
             branch_prefix: "test/",
             input_values: None,
+            base_branch_override: None,
+            branch_name_override: None,
         },
     )
     .await
@@ -192,6 +193,8 @@ async fn restore_workspace_errors_when_workspace_already_active() {
             name: "feature",
             branch_prefix: "test/",
             input_values: None,
+            base_branch_override: None,
+            branch_name_override: None,
         },
     )
     .await

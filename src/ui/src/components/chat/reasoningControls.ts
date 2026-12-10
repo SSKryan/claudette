@@ -1,9 +1,10 @@
+import i18n from "../../i18n";
 import {
   isMaxEffortAllowed,
   isXhighEffortAllowed,
 } from "./modelCapabilities";
 
-export type ReasoningControlVariant = "claude" | "codex";
+export type ReasoningControlVariant = "claude" | "codex" | "antigravity";
 
 export type ReasoningLevel = {
   id: string;
@@ -15,16 +16,51 @@ export type ReasoningModelLike = {
   providerKind?: string;
 };
 
+// `label` is a getter so the translation resolves at read time (after the
+// language is set), not at module load.
+function levelLabel(id: string): string {
+  switch (id) {
+    case "auto":
+      return i18n.t("chat:effort_level_auto");
+    case "low":
+      return i18n.t("chat:effort_level_low");
+    case "medium":
+      return i18n.t("chat:effort_level_medium");
+    case "high":
+      return i18n.t("chat:effort_level_high");
+    case "xhigh":
+      return i18n.t("chat:effort_level_xhigh");
+    default:
+      return i18n.t("chat:effort_level_max");
+  }
+}
+
+function level(id: string): ReasoningLevel {
+  return {
+    id,
+    get label() {
+      return levelLabel(id);
+    },
+  };
+}
+
 export const CLAUDE_EFFORT_LEVELS: readonly ReasoningLevel[] = [
-  { id: "auto", label: "Auto" },
-  { id: "low", label: "Low" },
-  { id: "medium", label: "Medium" },
-  { id: "high", label: "High" },
-  { id: "xhigh", label: "Extra High" },
-  { id: "max", label: "Max" },
+  level("auto"),
+  level("low"),
+  level("medium"),
+  level("high"),
+  level("xhigh"),
+  level("max"),
 ] as const;
 
 export const CODEX_REASONING_LEVELS: readonly ReasoningLevel[] = [
+  level("low"),
+  level("medium"),
+  level("high"),
+  level("xhigh"),
+] as const;
+
+export const ANTIGRAVITY_REASONING_LEVELS: readonly ReasoningLevel[] = [
   { id: "low", label: "Low" },
   { id: "medium", label: "Medium" },
   { id: "high", label: "High" },
@@ -34,11 +70,17 @@ export const CODEX_REASONING_LEVELS: readonly ReasoningLevel[] = [
 export function reasoningVariantForModel(
   model: ReasoningModelLike | undefined,
 ): ReasoningControlVariant {
-  return model?.providerKind === "codex_native" ||
+  if (
+    model?.providerKind === "codex_native" ||
     model?.providerId === "codex" ||
     model?.providerId === "experimental-codex"
-    ? "codex"
-    : "claude";
+  ) {
+    return "codex";
+  }
+  if (model?.providerKind === "antigravity" || model?.providerId === "antigravity") {
+    return "antigravity";
+  }
+  return "claude";
 }
 
 export function getReasoningLevels(
@@ -46,6 +88,7 @@ export function getReasoningLevels(
   variant: ReasoningControlVariant,
 ): readonly ReasoningLevel[] {
   if (variant === "codex") return CODEX_REASONING_LEVELS;
+  if (variant === "antigravity") return ANTIGRAVITY_REASONING_LEVELS;
   if (isXhighEffortAllowed(model)) return CLAUDE_EFFORT_LEVELS;
   if (isMaxEffortAllowed(model)) {
     return CLAUDE_EFFORT_LEVELS.filter((level) => level.id !== "xhigh");
@@ -61,15 +104,18 @@ export function normalizeReasoningLevel(
   variant: ReasoningControlVariant,
 ): string {
   const value = level?.trim() || (variant === "claude" ? "auto" : "high");
-  if (variant === "codex" && (value === "auto" || value === "default")) {
+  if (variant !== "claude" && (value === "auto" || value === "default")) {
     return "high";
+  }
+  if (variant === "antigravity" && value === "max") {
+    return "xhigh";
   }
   if (getReasoningLevels(model, variant).some((candidate) => candidate.id === value)) {
     return value;
   }
   if (value === "max") return "high";
   if (value === "xhigh") return "high";
-  if (variant === "codex") return "high";
+  if (variant !== "claude") return "high";
   return "auto";
 }
 

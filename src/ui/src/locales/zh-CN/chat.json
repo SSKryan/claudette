@@ -53,6 +53,7 @@
   "missing_worktree_recreate_failed": "重建 worktree 失败：{{error}}",
   "missing_worktree_archive_failed": "归档工作区失败：{{error}}",
   "agent_question_next": "下一个",
+  "agent_question_skip": "跳过",
   "change_model": "切换模型",
   "change_model_extra_usage": "切换模型（额外用量：1M 上下文按 API 费率计费）",
   "fast_mode_enable": "启用快速模式（更快输出，相同模型）",
@@ -92,6 +93,10 @@
   "mcp_retry": "重试",
   "manage_connectors": "管理连接器",
   "thinking_chip": "思考",
+  "advisor_consulting": "正在咨询顾问…",
+  "advisor_consulted": "已咨询顾问",
+  "advisor_failed": "顾问不可用",
+  "advisor_stopped": "顾问咨询已停止",
   "codex_reasoning_chip": "推理",
   "codex_reasoning_effort": "智能等级",
   "plan_chip": "计划",
@@ -102,6 +107,8 @@
   "model_picker_no_results": "没有匹配的模型",
   "model_picker_clear_search": "清除搜索",
   "you_label": "你",
+  "scheduled_badge": "已计划",
+  "scheduled_badge_title": "此提示由计划任务发送（侧边栏中的时钟图标）。",
   "agent_question_title": "智能体提问",
   "agent_question_submit_answer": "提交回答",
   "agent_question_or_type": "或在下方输入你的回应",
@@ -147,6 +154,7 @@
   "session_new": "新建会话",
   "session_close": "关闭会话",
   "session_close_diff": "关闭差异视图",
+  "session_close_terminal": "关闭终端",
   "session_running_confirm_close": "此会话仍在运行中。停止并关闭 “{{name}}” 吗？",
   "session_running_confirm_close_multi": "{{count}} 个会话仍在运行中。停止并关闭它们吗？",
   "session_active_confirm_close": "关闭当前活动的会话 “{{name}}” 吗？",
@@ -178,6 +186,9 @@
 
   "code_block_copy": "复制代码",
   "code_block_copied": "已复制",
+  "code_block_expand": "展开",
+  "code_block_collapse": "收起",
+  "code_block_lines_other": "{{count}} 行",
   "attachment_close_lightbox": "关闭图片预览",
 
   "cli_invocation_expand": "显示完整 claude 命令",
@@ -214,5 +225,61 @@
   "auth_resolved_label": "已解决",
   "auth_resolved_message": "此聊天的 Claude Code 登录已恢复。",
 
-  "terminal_failed_to_start": "启动 shell 失败"
+  "terminal_failed_to_start": "启动 shell 失败",
+
+  "agent_tokens": "{{tokens}} 个 token",
+  "agent_show_all_calls": "显示全部 {{count}} 次工具调用",
+  "agent_show_fewer_calls": "收起",
+  "agent_result_show_more": "显示完整结果",
+  "agent_result_show_less": "收起",
+  "agents_running": "{{count}} 个运行中",
+  "agents_done": "{{count}} 个已完成",
+  "agents_failed": "{{count}} 个失败",
+  "agents_stopped": "{{count}} 个已停止",
+  "agents_queued": "{{count}} 个排队中",
+  "task_progress_count": "{{completed}}/{{total}} 个任务",
+  "tab_rename_failed": "重命名失败：{{error}}",
+
+  "header_totals_chats_other": "{{count}} 个聊天",
+  "header_totals_tokens": "{{tokens}} 令牌",
+
+  "new_chat_menu_aria": "新建聊天",
+  "new_chat_filter_placeholder": "筛选代理、提示词和打开方式…",
+  "new_chat_filter_aria": "筛选新建聊天菜单",
+  "new_chat_open_group": "打开",
+  "new_chat_open_terminal": "终端",
+  "new_chat_open_file": "文件",
+  "new_chat_open_editor": "{{app}}",
+  "new_chat_with": "新建聊天，使用",
+  "new_chat_default_agent": "默认代理",
+  "new_chat_default_suffix": "默认",
+  "new_chat_from_pinned": "从置顶提示词开始",
+  "new_chat_agent_settings": "代理设置…",
+  "new_chat_no_matches": "没有匹配项",
+
+  "tool_meta_lines_other": "{{count}} 行",
+
+  "pinned_prompts_group_aria": "置顶提示词",
+  "pinned_prompts_more_aria_other": "另外 {{count}} 个置顶提示词",
+
+  "composer_stop": "停止",
+  "composer_queue": "排队",
+  "composer_queue_tooltip": "将此消息排队，待代理完成后发送",
+  "composer_context_chip": "上下文 {{percent}}%",
+
+  "rail_tab_agents": "代理",
+  "rail_processes_title": "进程",
+  "rail_process_open": "在终端中打开",
+
+  "rail_changes_vs": "对比 {{base}}",
+  "rail_changes_commit": "提交…",
+  "rail_changes_commit_title": "请此聊天中的代理提交更改",
+  "rail_changes_commit_prompt": "用清晰的提交信息提交当前更改。",
+  "rail_changes_review": "查看差异",
+  "rail_changes_uncommitted": "未提交",
+  "rail_changes_committed": "此分支上已提交",
+
+  "files_filter_placeholder": "筛选文件…",
+  "files_filter_aria": "按名称或路径筛选文件",
+  "files_filter_no_matches": "没有匹配的文件"
 }

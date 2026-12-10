@@ -106,10 +106,18 @@ pub use terminal::CLAUDETTE_TERMINAL_TITLE;
 mod remote;
 
 mod checkpoint;
-pub use checkpoint::WorkflowActivityResolution;
 pub(crate) use checkpoint::sha256_hex;
+pub use checkpoint::{AgentActivityUpdate, WorkflowActivityResolution};
 
 mod chat;
+mod factory;
+mod factory_proposal;
+pub(crate) use factory_proposal::{DraftStart, ProposalMove};
+mod subagent;
+mod turn_usage;
+
+mod child_run;
+pub use child_run::{ChildRunWrite, NewChildRun};
 
 mod workspace;
 pub use workspace::WORKSPACE_ORDER_MODE_PREFIX;
@@ -117,6 +125,14 @@ pub use workspace::WORKSPACE_ORDER_MODE_PREFIX;
 mod commands;
 
 mod usage;
+
+mod relay;
+pub use relay::{RelayPinEntryRow, RelayPinRow};
+
+mod relay_grants;
+pub use relay_grants::{GrantTargetKind, InviteProposalRow, PersonGrantRow, ScopedWorkspaceRow};
+
+mod documents;
 
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -336,6 +352,7 @@ impl Database {
         }
         self.gc_orphan_blobs_after_delete(work.file_rows);
         self.best_effort_incremental_vacuum_after_delete(work.file_rows + work.deleted);
+        self.sweep_child_run_logs_after_delete(work.deleted);
     }
 
     /// Drop `checkpoint_blobs` rows that no `checkpoint_files` row references.
@@ -514,36 +531,44 @@ impl Database {
 
         if has_orphaned_ws {
             let tx = self.conn.unchecked_transaction()?;
-            let orphaned: Vec<(String, Option<String>, i64)> = {
+            // Only the workspace id: the legacy `workspaces.session_id` /
+            // `turn_count` columns were dropped by
+            // 20260508142050_drop_legacy_workspace_session_columns, so the
+            // healed session starts fresh (no Claude session, zero turns).
+            let orphaned: Vec<String> = {
                 let mut stmt = tx.prepare(
-                    "SELECT w.id, w.session_id, w.turn_count
+                    "SELECT w.id
                      FROM workspaces w
                      WHERE NOT EXISTS (
                          SELECT 1 FROM chat_sessions cs WHERE cs.workspace_id = w.id
                      )",
                 )?;
-                stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                stmt.query_map([], |row| row.get(0))?
                     .collect::<Result<Vec<_>, _>>()?
             };
-            for (ws_id, claude_sid, tc) in &orphaned {
+            for ws_id in &orphaned {
                 let sid = uuid::Uuid::new_v4().to_string();
                 tx.execute(
                     "INSERT INTO chat_sessions
                         (id, workspace_id, session_id, name, name_edited,
                          turn_count, sort_order, status)
-                     VALUES (?1, ?2, ?3, 'Main', 0, ?4, 0, 'active')",
-                    params![sid, ws_id, claude_sid, tc],
-                )?;
-                tx.execute(
-                    "UPDATE chat_messages SET chat_session_id = ?1
-                     WHERE workspace_id = ?2 AND chat_session_id IS NULL",
+                     VALUES (?1, ?2, NULL, 'Main', 0, 0, 0, 'active')",
                     params![sid, ws_id],
                 )?;
-                tx.execute(
-                    "UPDATE conversation_checkpoints SET chat_session_id = ?1
-                     WHERE workspace_id = ?2 AND chat_session_id IS NULL",
-                    params![sid, ws_id],
-                )?;
+                // Reattach history whose session is NULL *or* gone: a
+                // session deleted with foreign keys off (an external
+                // `sqlite3` shell) skips the cascade and leaves the dead id.
+                for table in ["chat_messages", "conversation_checkpoints"] {
+                    tx.execute(
+                        &format!(
+                            "UPDATE {table} SET chat_session_id = ?1
+                             WHERE workspace_id = ?2
+                               AND (chat_session_id IS NULL
+                                    OR chat_session_id NOT IN (SELECT id FROM chat_sessions))"
+                        ),
+                        params![sid, ws_id],
+                    )?;
+                }
             }
             tx.commit()?;
         }
@@ -633,6 +658,78 @@ fn is_fresh_database_file(path: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::db::test_support::*;
+
+    /// A workspace left with no chat session must not stop the database
+    /// opening: `heal_orphaned_sessions` runs on every open and once read
+    /// `workspaces.session_id` / `turn_count`, which
+    /// `20260508142050_drop_legacy_workspace_session_columns` removed.
+    ///
+    /// The sessions are deleted with foreign keys off (as an external
+    /// `sqlite3` shell does by default), so the cascade never runs and the
+    /// message and checkpoint keep the dead session id. Healing must
+    /// reattach that history, not just rows whose id is already NULL.
+    #[test]
+    fn open_heals_workspace_without_chat_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        {
+            let db = Database::open(&path).unwrap();
+            db.insert_repository(&make_repo("r1", "/tmp/repo1", "repo1"))
+                .unwrap();
+            db.insert_workspace(&make_workspace("w1", "r1", "ws"))
+                .unwrap();
+            db.conn()
+                .execute_batch(
+                    "INSERT INTO chat_messages (id, workspace_id, chat_session_id, role, content)
+                         SELECT 'm1', 'w1', id, 'user', 'hello'
+                         FROM chat_sessions WHERE workspace_id = 'w1';
+                     INSERT INTO chat_messages (id, workspace_id, role, content)
+                         VALUES ('m2', 'w1', 'assistant', 'unassigned');
+                     INSERT INTO conversation_checkpoints
+                         (id, workspace_id, chat_session_id, message_id, turn_index)
+                         SELECT 'cp1', 'w1', id, 'm1', 0
+                         FROM chat_sessions WHERE workspace_id = 'w1';
+                     PRAGMA foreign_keys=OFF;
+                     DELETE FROM chat_sessions WHERE workspace_id = 'w1';
+                     PRAGMA foreign_keys=ON;",
+                )
+                .unwrap();
+        }
+
+        let db = Database::open(&path).expect("open must heal, not fail");
+        let (sid, name, turns): (String, String, i64) = db
+            .conn()
+            .query_row(
+                "SELECT id, name, turn_count FROM chat_sessions WHERE workspace_id = 'w1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(name, "Main");
+        assert_eq!(turns, 0);
+        for (table, id) in [
+            ("chat_messages", "m1"),
+            ("chat_messages", "m2"),
+            ("conversation_checkpoints", "cp1"),
+        ] {
+            let got: String = db
+                .conn()
+                .query_row(
+                    &format!("SELECT chat_session_id FROM {table} WHERE id = ?1"),
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(got, sid, "{table} {id} must be reattached to Main");
+        }
+        let violations: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(violations, 0);
+    }
 
     // --- Write-lock / busy-retry tests ---
 
@@ -1049,6 +1146,67 @@ mod tests {
         assert_eq!(
             new_value, "new-value",
             "explicit new-id override must not be clobbered by INSERT OR IGNORE",
+        );
+    }
+
+    const END_REASON_MIGRATION: &str = "20261208143541_agent_session_end_reason";
+
+    #[test]
+    fn test_migrations_end_reason_column_on_fresh_db() {
+        let db = Database::open_in_memory().unwrap();
+        let (col_type, notnull, default): (String, i64, Option<String>) = db
+            .conn()
+            .query_row(
+                "SELECT type, \"notnull\", dflt_value FROM pragma_table_info('agent_sessions')
+                 WHERE name = 'end_reason'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(col_type, "TEXT");
+        assert_eq!(notnull, 0, "end_reason must be nullable");
+        assert_eq!(default, None, "end_reason must have no default");
+    }
+
+    #[test]
+    fn test_migrations_end_reason_leaves_existing_rows_null() {
+        // Build the schema as it stood before this migration, seed open and
+        // ended sessions, then apply the migration: no backfill, all NULL.
+        let mut conn = Connection::open_in_memory().unwrap();
+        Database::configure_connection(&mut conn, true).unwrap();
+        let db = Database { conn };
+        let pos = MIGRATIONS
+            .iter()
+            .position(|m| m.id == END_REASON_MIGRATION)
+            .expect("end_reason migration registered");
+        db.migrate_with(&MIGRATIONS[..pos]).unwrap();
+        db.conn()
+            .execute_batch(
+                "INSERT INTO agent_sessions (id, repository_id) VALUES ('open', 'r1');
+                 INSERT INTO agent_sessions (id, repository_id, ended_at, completed_ok)
+                     VALUES ('ok', 'r1', datetime('now'), 1);
+                 INSERT INTO agent_sessions (id, repository_id, ended_at, completed_ok)
+                     VALUES ('failed', 'r1', datetime('now'), 0);",
+            )
+            .unwrap();
+
+        db.migrate_with(MIGRATIONS).unwrap();
+        let conn = db.conn();
+
+        let rows: Vec<(String, Option<String>, i64)> = conn
+            .prepare("SELECT id, end_reason, completed_ok FROM agent_sessions ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("failed".to_string(), None, 0),
+                ("ok".to_string(), None, 1),
+                ("open".to_string(), None, 0),
+            ]
         );
     }
 

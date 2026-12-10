@@ -22,6 +22,7 @@ const serviceMocks = vi.hoisted(() => ({
   cancelClaudeAuthLogin: vi.fn(() => Promise.resolve()),
   submitClaudeAuthCode: vi.fn(() => Promise.resolve()),
   launchCodexLogin: vi.fn(() => Promise.resolve()),
+  launchAntigravityLogin: vi.fn(() => Promise.resolve()),
 }));
 
 const eventMocks = vi.hoisted(() => {
@@ -100,7 +101,7 @@ describe("ChatAuthFailureCallout", () => {
   it("marks Codex auth failures recovered when Codex login completes", async () => {
     const element = await renderCallout();
     const button = Array.from(element.querySelectorAll("button")).find((item) =>
-      item.textContent?.includes("auth_sign_in"),
+      item.textContent?.includes("Sign in"),
     );
 
     await act(async () => {

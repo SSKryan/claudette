@@ -7,8 +7,9 @@ import {
   useDeferredValue,
   type ReactNode,
 } from "react";
+import { openClaudetteTerminal, toggleTerminalView } from "../terminal/terminalTabActions";
+import { revealSetupTerminal } from "../terminal/terminalTabActions";
 import { useTranslation } from "react-i18next";
-import { Search, ChevronLeft, File } from "lucide-react";
 import { useAppStore } from "../../stores/useAppStore";
 import { applyTheme, applyUserFonts, findTheme, loadAllThemes, cacheThemePreference, getThemeDataAttr } from "../../utils/theme";
 import {
@@ -51,7 +52,9 @@ import {
   searchFileIndex,
   type FileSearchResult,
 } from "./fileFuzzySearch";
+import { makeChatMessage } from "../../utils/chatMessage";
 import styles from "./CommandPalette.module.css";
+import { Icon } from "../ui";
 
 const FILE_RESULT_ROW_HEIGHT = 52;
 const FILE_RESULT_OVERSCAN = 6;
@@ -86,14 +89,14 @@ function dirnameMatches(result: FileSearchResult): number[] {
 }
 
 export function CommandPalette() {
-  const { t } = useTranslation("chat");
+  const { t } = useTranslation(["chat", "common"]);
   const toggleCommandPalette = useAppStore((s) => s.toggleCommandPalette);
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
-  const toggleTerminalPanel = useAppStore((s) => s.toggleTerminalPanel);
   const toggleRightSidebar = useAppStore((s) => s.toggleRightSidebar);
   const toggleFuzzyFinder = useAppStore((s) => s.toggleFuzzyFinder);
   const openModal = useAppStore((s) => s.openModal);
   const selectedWorkspaceId = useAppStore((s) => s.selectedWorkspaceId);
+  const claudetteTerminalEnabled = useAppStore((s) => s.claudetteTerminalEnabled);
   const selectedWorkspaceFilesRefreshNonce = useAppStore((s) =>
     s.selectedWorkspaceId
       ? (s.fileTreeRefreshNonceByWorkspace[s.selectedWorkspaceId] ?? 0)
@@ -251,22 +254,22 @@ export function CommandPalette() {
     try {
       const generated = await generateWorkspaceName();
       const result = await createWorkspaceService(repoId, generated.slug, true);
-      addWorkspace(result.workspace);
+      // Stamp the UI-only `remote_connection_id` as local. Don't rely on
+      // the backend's early `workspaces-changed` emit having stamped the
+      // row first; an `undefined` value strands environment preparation.
+      addWorkspace({ ...result.workspace, remote_connection_id: null });
       selectWorkspace(result.workspace.id);
       const sessionId = result.default_session_id;
       if (generated.message) {
-        addChatMessage(sessionId, {
-          id: crypto.randomUUID(),
-          workspace_id: result.workspace.id,
-          chat_session_id: sessionId,
-          role: "System",
-          content: generated.message,
-          cost_usd: null,
-          duration_ms: null,
-          created_at: new Date().toISOString(),
-          thinking: null,
-          input_tokens: null, output_tokens: null, cache_read_tokens: null, cache_creation_tokens: null,
-        });
+        addChatMessage(
+          sessionId,
+          makeChatMessage({
+            workspaceId: result.workspace.id,
+            sessionId,
+            role: "System",
+            content: generated.message,
+          }),
+        );
       }
       // Check for setup script and prompt for confirmation.
       try {
@@ -286,6 +289,7 @@ export function CommandPalette() {
                 addChatMessage,
                 setRunningSetupScript: useAppStore.getState().setRunningSetupScript,
                 addToast,
+                revealSetupTerminal: (ws, session) => void revealSetupTerminal(ws, session),
                 workspaceName: result.workspace.name,
               },
             });
@@ -385,7 +389,11 @@ export function CommandPalette() {
     () =>
       buildCommands({
         toggleSidebar,
-        toggleTerminalPanel,
+        toggleTerminalPanel: () => void toggleTerminalView(),
+        showClaudetteTerminal:
+          claudetteTerminalEnabled && selectedWorkspaceId
+            ? () => void openClaudetteTerminal(selectedWorkspaceId)
+            : undefined,
         toggleRightSidebar,
         toggleFuzzyFinder,
         openModal,
@@ -434,14 +442,14 @@ export function CommandPalette() {
         updateWorkspace: (id: string, updates: Record<string, unknown>) => updateWorkspace(id, updates),
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [themes, selectedWorkspaceId, selectedSessionId, currentRepoId, thinkingEnabled, planMode, fastMode, effortLevel, selectedModel, selectedModelProvider, keybindings, enterThemeMode, enterFileMode, applyThemeById, handleCreateWorkspace, clearAgentApproval],
+    [themes, selectedWorkspaceId, claudetteTerminalEnabled, selectedSessionId, currentRepoId, thinkingEnabled, planMode, fastMode, effortLevel, selectedModel, selectedModelProvider, keybindings, enterThemeMode, enterFileMode, applyThemeById, handleCreateWorkspace, clearAgentApproval, t],
   );
 
   // Build sub-menu command lists
   const themeCommands = useMemo(
     () => buildThemeCommands(themes, applyThemeById, close),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [themes, applyThemeById],
+    [themes, applyThemeById, t],
   );
 
   // Single source for visibility — `useModelRegistry` applies the
@@ -461,7 +469,7 @@ export function CommandPalette() {
       selectedModelProvider,
     ),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [selectedModel, selectedModelProvider, selectedSessionId, modelRegistry],
+    [selectedModel, selectedModelProvider, selectedSessionId, modelRegistry, t],
   );
 
   const effortCommands = useMemo(
@@ -523,7 +531,7 @@ export function CommandPalette() {
   const grouped = useMemo<GroupedCommands[]>(() => {
     if (mode === "theme") {
       return filteredCommands.length > 0
-        ? [{ category: "theme", label: "Select a Theme", commands: filteredCommands }]
+        ? [{ category: "theme", label: t("common:palette_select_theme"), commands: filteredCommands }]
         : [];
     }
     if (mode === "file") {
@@ -533,11 +541,11 @@ export function CommandPalette() {
     // so the relevance sort isn't overridden by category order.
     if (query.trim()) {
       return filteredCommands.length > 0
-        ? [{ category: "general", label: "Results", commands: filteredCommands }]
+        ? [{ category: "general", label: t("common:palette_results"), commands: filteredCommands }]
         : [];
     }
     return groupCommandsByCategory(filteredCommands);
-  }, [filteredCommands, mode]);
+  }, [filteredCommands, mode, t]);
 
   // Rendered (visual) order — what arrow keys must index into so the
   // highlighted row and the command executed on Enter always agree.
@@ -714,13 +722,13 @@ export function CommandPalette() {
             <button
               className={styles.backBtn}
               onClick={exitSubMenu}
-              title="Back to commands"
+              title={t("common:palette_back")}
               type="button"
             >
-              <ChevronLeft size={16} />
+              <Icon name="chevron-left" />
             </button>
           ) : (
-            <Search size={16} className={styles.inputIcon} />
+            <Icon name="search" className={styles.inputIcon} />
           )}
           <input
             ref={inputRef}
@@ -732,11 +740,11 @@ export function CommandPalette() {
             }}
             onKeyDown={handleKeyDown}
             placeholder={
-              mode === "theme" ? "Search themes..."
-              : mode === "model" ? "Select model..."
-              : mode === "effort" ? "Select effort level..."
-              : mode === "file" ? "Search files..."
-              : "Type a command..."
+              mode === "theme" ? t("common:palette_placeholder_theme")
+              : mode === "model" ? t("common:palette_placeholder_model")
+              : mode === "effort" ? t("common:palette_placeholder_effort")
+              : mode === "file" ? t("common:palette_placeholder_file")
+              : t("common:palette_placeholder_main")
             }
             autoFocus
             autoComplete="off"
@@ -746,10 +754,10 @@ export function CommandPalette() {
           />
           {mode !== "main" && (
             <span className={styles.modeBadge}>
-              {mode === "theme" ? "Theme"
-                : mode === "model" ? "Model"
-                : mode === "effort" ? "Effort"
-                : "Files"}
+              {mode === "theme" ? t("common:palette_badge_theme")
+                : mode === "model" ? t("common:palette_badge_model")
+                : mode === "effort" ? t("common:palette_badge_effort")
+                : t("common:palette_badge_files")}
             </span>
           )}
         </div>
@@ -765,11 +773,11 @@ export function CommandPalette() {
         >
           {resultCount === 0 ? (
             <div className={styles.empty}>
-              {mode === "theme" ? "No matching themes"
-                : mode === "model" ? "No matching models"
-                : mode === "effort" ? "No matching levels"
-                : mode === "file" ? (filesLoading ? "Loading files..." : filesLoadError ? `Failed to load files: ${filesLoadError}` : "No matching files")
-                : "No matching commands"}
+              {mode === "theme" ? t("common:palette_empty_themes")
+                : mode === "model" ? t("common:palette_empty_models")
+                : mode === "effort" ? t("common:palette_empty_levels")
+                : mode === "file" ? (filesLoading ? t("common:palette_loading_files") : filesLoadError ? t("common:palette_files_load_failed", { error: filesLoadError }) : t("common:palette_empty_files"))
+                : t("common:palette_empty_commands")}
             </div>
           ) : mode === "file" ? (
             <div
@@ -798,7 +806,7 @@ export function CommandPalette() {
                     onMouseDown={(e) => e.preventDefault()}
                     onMouseEnter={() => setSelectedIndex(idx)}
                   >
-                    <File size={18} className={styles.resultIcon} />
+                    <Icon name="file" className={styles.resultIcon} />
                     <div className={styles.resultBody}>
                       <div className={styles.resultName}>
                         {renderHighlightedText(result.entry.basename, result.basenameMatches)}
@@ -817,7 +825,6 @@ export function CommandPalette() {
             grouped.map((group) => {
               const items = group.commands.map((cmd) => {
                 const idx = flatIndex++;
-                const Icon = cmd.icon;
                 const isTheme = cmd.id.startsWith("theme:");
                 const themeColor = isTheme
                   ? themes.find((t) => t.id === cmd.id.slice("theme:".length))
@@ -841,13 +848,13 @@ export function CommandPalette() {
                         style={{ background: themeColor }}
                       />
                     ) : (
-                      <Icon size={18} className={styles.resultIcon} />
+                      <Icon name={cmd.icon} className={styles.resultIcon} />
                     )}
                     <div className={styles.resultBody}>
                       <div className={styles.resultName}>
                         {cmd.name}
                         {isActive && (
-                          <span className={styles.activeBadge}>current</span>
+                          <span className={styles.activeBadge}>{t("common:palette_current")}</span>
                         )}
                       </div>
                       {cmd.description && (
@@ -883,14 +890,14 @@ export function CommandPalette() {
 
         <div className={styles.footer}>
           <span className={styles.footerHint}>
-            <span className={styles.kbd}>↑↓</span> navigate
+            <span className={styles.kbd}>↑↓</span> {t("common:palette_hint_navigate")}
           </span>
           <span className={styles.footerHint}>
-            <span className={styles.kbd}>↵</span> select
+            <span className={styles.kbd}>↵</span> {t("common:palette_hint_select")}
           </span>
           <span className={styles.footerHint}>
             <span className={styles.kbd}>esc</span>
-            {mode !== "main" ? " back" : " close"}
+            {mode !== "main" ? ` ${t("common:palette_hint_back")}` : ` ${t("common:palette_hint_close")}`}
           </span>
         </div>
       </div>

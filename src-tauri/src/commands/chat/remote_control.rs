@@ -6,9 +6,8 @@ use claudette::agent::{
 };
 use claudette::agent_backend::AgentBackendRuntimeHarness;
 use claudette::chat::{
-    BuildAssistantArgs, CheckpointArgs, assistant_usage_fields_from_result,
-    build_assistant_chat_message, create_turn_checkpoint, extract_assistant_text,
-    extract_event_thinking,
+    CheckpointArgs, PersistAssistantArgs, assistant_usage_fields_from_result,
+    create_turn_checkpoint, persist_main_chat_assistant,
 };
 use claudette::db::Database;
 use claudette::env::WorkspaceEnv;
@@ -20,10 +19,9 @@ use crate::state::{
     AgentSessionState, AppState, ClaudeRemoteControlLifecycle, ClaudeRemoteControlStatus,
 };
 
-use super::{
-    AgentStreamPayload, build_agent_hook_bridge, now_iso, start_bridge_and_inject_mcp,
-    start_chat_bridge,
-};
+use super::send::turn_usage::TurnUsageTracker;
+use super::{AgentStreamPayload, build_agent_hook_bridge, now_iso, start_bridge_and_inject_mcp};
+use crate::commands::factory::orchestrator::TurnObserver;
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,6 +91,7 @@ pub async fn set_claude_remote_control(
         disable_1m_context,
         backend_id,
     };
+    let startup = state.session_startup.acquire(&chat_session_id).await;
     let db = Database::open(&state.db_path).map_err(|e| e.to_string())?;
     let chat_session = db
         .get_chat_session(&chat_session_id)
@@ -155,6 +154,7 @@ pub async fn set_claude_remote_control(
         };
         (ps, pid)
     };
+    drop(startup);
 
     if enabled && should_pin_title_before_control_request(&chat_session) {
         let title_messages = {
@@ -303,6 +303,8 @@ fn remote_control_requires_claude_cli_message(harness: AgentBackendRuntimeHarnes
     let harness_label = match harness {
         AgentBackendRuntimeHarness::ClaudeCode => "Claude CLI",
         AgentBackendRuntimeHarness::CodexAppServer => "Codex app-server",
+        AgentBackendRuntimeHarness::AntigravityAcp => "Antigravity ACP",
+        AgentBackendRuntimeHarness::Acp => "ACP",
     };
     format!(
         "Claude Remote Control requires the Claude CLI runtime, but this backend is configured to run through the {harness_label} runtime. \
@@ -348,6 +350,7 @@ async fn store_deferred_enable_status(
                 session_fast_mode: false,
                 session_disable_1m_context: false,
                 session_backend_hash: String::new(),
+                session_additional_dirs: Vec::new(),
                 pending_permissions: std::collections::HashMap::new(),
                 running_background_tasks: std::collections::HashSet::new(),
                 background_wake_active: false,
@@ -464,17 +467,25 @@ async fn ensure_persistent_session_for_remote_control(
             .map_err(|e| e.to_string())?
     };
     let mcp_config = claudette::mcp::cli_config_from_rows(&db_rows);
-    let (send_to_user_enabled, interaction_enabled, team_agent_session_tabs_enabled) = {
+    let (
+        send_to_user_enabled,
+        interaction_enabled,
+        team_agent_session_tabs_enabled,
+        rich_blocks_enabled,
+        documents_nudge,
+        claude_artifact_opt_in,
+    ) = {
         let db = Database::open(db_path).map_err(|e| e.to_string())?;
         (
             claudette::agent_mcp::is_builtin_plugin_enabled(&db, "send_to_user"),
             claudette::agent_mcp::claudette_mcp_enabled(&db),
             super::send::team_agent_session_tabs_enabled(&db),
+            claudette::agent_mcp::rich_blocks_enabled(&db),
+            // Remote-control sessions always run the Claude Code harness.
+            claudette::agent_mcp::DocumentsNudge::from_settings(&db, true),
+            claudette::documents::settings::claude_artifact_opt_in(&db),
         )
     };
-    // send_to_user (default on) + the experimental interaction tools share one
-    // MCP server; inject it when either is enabled (nudges stay independent).
-    let claudette_server_enabled = send_to_user_enabled || interaction_enabled;
     let instructions = {
         let from_config = repo.as_ref().and_then(|r| {
             let path = r.path.clone();
@@ -485,18 +496,32 @@ async fn ensure_persistent_session_for_remote_control(
         });
         from_config.or_else(|| repo.as_ref().and_then(|r| r.custom_instructions.clone()))
     };
-    let nudge = claudette::agent_mcp::compose_mcp_nudge(send_to_user_enabled, interaction_enabled);
+    // Scheduling/Monitor guidance is always on (the MCP server is injected
+    // unconditionally); the send_to_user and interaction sections are gated
+    // on their own toggles. Mirrors the spawn path in `commands/chat/send.rs`.
+    let nudge = claudette::agent_mcp::compose_mcp_nudge(claudette::agent_mcp::McpNudgeOptions {
+        send_to_user: send_to_user_enabled,
+        interaction: interaction_enabled,
+        rich_blocks: rich_blocks_enabled,
+        documents: documents_nudge,
+    });
     // Remote-control sessions always launch through Claude CLI, so the
     // Claude-Code MCP rule block applies; it steers to our interaction tools
     // when the experimental feature is on (else the native AskUserQuestion).
     let claude_mcp_rules = claudette::agent_mcp::claude_code_mcp_rules(interaction_enabled);
     let custom_instructions = claudette::global_prompt::compose_system_prompt(
         instructions.as_deref(),
-        nudge.as_deref(),
+        Some(nudge.as_str()),
         Some(claude_mcp_rules.as_str()),
     );
-    let level = launch_options.permission_level.as_deref().unwrap_or("full");
-    if !matches!(level, "readonly" | "standard" | "full") {
+    // A factory review session is capped at `review` here too (D31).
+    let level = crate::commands::factory::orchestrator::session_level(
+        db_path,
+        &chat_session_id,
+        launch_options.permission_level.as_deref(),
+    )?;
+    let level = level.as_str();
+    if !claudette::permissions::is_known_level(level) {
         tracing::warn!(
             target: "claudette::remote",
             level = %level,
@@ -530,34 +555,39 @@ async fn ensure_persistent_session_for_remote_control(
             backend_runtime.harness,
         ));
     }
-    let extra_claude_flags = {
+    let (extra_claude_flags, additional_dirs) = {
         let db = Database::open(db_path).map_err(|e| e.to_string())?;
-        let guard = state.claude_flag_defs.read().await;
-        match &*guard {
-            crate::state::ClaudeFlagDiscovery::Ok(defs) => {
-                match claudette::claude_flags_store::resolve_for_repo(
-                    &db,
-                    defs,
-                    Some(workspace.repository_id.as_str()),
-                ) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        tracing::warn!(
-                            target: "claudette::remote",
-                            repo_id = %workspace.repository_id,
-                            error = %e,
-                            "failed to resolve claude flags"
-                        );
-                        Vec::new()
+        let extra = {
+            let guard = state.claude_flag_defs.read().await;
+            match &*guard {
+                crate::state::ClaudeFlagDiscovery::Ok(defs) => {
+                    match claudette::claude_flags_store::resolve_for_repo(
+                        &db,
+                        defs,
+                        Some(workspace.repository_id.as_str()),
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            tracing::warn!(
+                                target: "claudette::remote",
+                                repo_id = %workspace.repository_id,
+                                error = %e,
+                                "failed to resolve claude flags"
+                            );
+                            Vec::new()
+                        }
                     }
                 }
+                crate::state::ClaudeFlagDiscovery::Err(msg) => {
+                    tracing::warn!(target: "claudette::remote", error = %msg, "claude flag discovery failed");
+                    Vec::new()
+                }
+                crate::state::ClaudeFlagDiscovery::Loading => Vec::new(),
             }
-            crate::state::ClaudeFlagDiscovery::Err(msg) => {
-                tracing::warn!(target: "claudette::remote", error = %msg, "claude flag discovery failed");
-                Vec::new()
-            }
-            crate::state::ClaudeFlagDiscovery::Loading => Vec::new(),
-        }
+        };
+        let dirs =
+            claudette::session_dirs::list_session_dirs(&db, &chat_session_id).unwrap_or_default();
+        (extra, dirs)
     };
     let mut agent_settings = AgentSettings {
         model: resolved_model,
@@ -572,21 +602,29 @@ async fn ensure_persistent_session_for_remote_control(
         backend_runtime,
         hook_bridge: None,
         extra_claude_flags,
+        review_session: level == "review",
+        additional_dirs,
+        claude_artifact_opt_in,
     };
-    let bridge = if claudette_server_enabled {
-        let (bridge, mcp_with_claudette) = start_bridge_and_inject_mcp(
+    // Inject the Claudette MCP server unconditionally — it carries the
+    // always-on scheduling tools (ScheduleWakeup / Cron*) and `Monitor`.
+    // The `send_to_user_enabled` toggle gates only that tool's nudge
+    // (above) and the call itself (in `agent_mcp_sink::handle_payload`),
+    // not the whole server. Same wiring as the spawn / respawn blocks in
+    // `chat::send::send_chat_message`.
+    let (bridge, generation) = {
+        let (bridge, mcp_with_claudette, generation) = start_bridge_and_inject_mcp(
             app,
             &state.db_path,
             &workspace_id,
             &chat_session_id,
+            agent_settings.backend_runtime.harness,
             agent_settings.mcp_config.clone(),
             interaction_enabled,
         )
         .await?;
         agent_settings.mcp_config = mcp_with_claudette;
-        bridge
-    } else {
-        start_chat_bridge(app, &state.db_path, &workspace_id, &chat_session_id).await?
+        (bridge, generation)
     };
     agent_settings.hook_bridge = Some(build_agent_hook_bridge(&bridge)?);
 
@@ -607,11 +645,21 @@ async fn ensure_persistent_session_for_remote_control(
         settings: &agent_settings,
         workspace_env: Some(&ws_env),
         resolved_env: Some(&resolved_env),
+        agent_identity: Some(&state.child_auth.identity_for(&chat_session_id)),
     })
     .await
     .map_err(|err| crate::missing_cli::handle_err(app, &err).unwrap_or(err))?;
     let ps = Arc::new(AgentSession::from_claude_code(ps));
+    let child_events = ps.subscribe();
     let pid = ps.pid();
+    // Remote turns on this process are attributed to these settings.
+    super::send::turn_usage::remember_launch(
+        db_path,
+        &agent_settings,
+        &workspace_id,
+        &chat_session_id,
+        &workspace.repository_id,
+    );
 
     {
         let mut agents = state.agents.write().await;
@@ -636,6 +684,7 @@ async fn ensure_persistent_session_for_remote_control(
                 session_fast_mode: false,
                 session_disable_1m_context: false,
                 session_backend_hash: String::new(),
+                session_additional_dirs: Vec::new(),
                 pending_permissions: std::collections::HashMap::new(),
                 running_background_tasks: std::collections::HashSet::new(),
                 background_wake_active: false,
@@ -665,6 +714,7 @@ async fn ensure_persistent_session_for_remote_control(
         session.session_fast_mode = agent_settings.fast_mode;
         session.session_disable_1m_context = agent_settings.disable_1m_context;
         session.session_backend_hash = agent_settings.backend_runtime.hash.clone();
+        session.session_additional_dirs = agent_settings.additional_dirs.clone();
         session.session_exited_plan = false;
         session.session_resolved_env = resolved_env.vars.clone();
         session.session_resolved_env_signature = resolved_env.source_signature();
@@ -680,6 +730,22 @@ async fn ensure_persistent_session_for_remote_control(
         let _ = db.reopen_agent_session(&claude_session_id);
         let _ = db.update_agent_session_turn(&claude_session_id, chat_session.turn_count);
     }
+    super::subagents::observe_process(
+        app,
+        &workspace_id,
+        &chat_session_id,
+        pid,
+        generation,
+        child_events,
+        ps.child_control_replay(),
+    );
+    super::send::detached_turns::watch(
+        app,
+        db_path.to_path_buf(),
+        workspace_id.clone(),
+        chat_session_id.clone(),
+        &ps,
+    );
     Ok((ps, pid))
 }
 
@@ -868,6 +934,10 @@ async fn ensure_remote_control_monitor(
         let mut last_assistant_msg_id: Option<String> = None;
         let mut pending_thinking: Option<String> = None;
         let mut latest_usage: Option<TokenUsage> = None;
+        // Per remote turn: set when the turn starts, dropped when it ends.
+        let mut turn_usage: Option<TurnUsageTracker> = None;
+        // Per remote turn too: the factory hears when it ends.
+        let mut factory_turn: Option<TurnObserver> = None;
 
         loop {
             let event = match rx.recv().await {
@@ -896,6 +966,10 @@ async fn ensure_remote_control_monitor(
 
             if let AgentEvent::ProcessExited(_) = &event {
                 clear_monitor_on_exit(&app, &workspace_id, &chat_session_id, pid).await;
+                // A remote turn the process died in ended without a Result.
+                if let Some(turn) = factory_turn.take() {
+                    turn.finish(&app, &chat_session_id);
+                }
                 if remote_turn_active {
                     emit_agent_stream(&app, &workspace_id, &chat_session_id, event);
                 }
@@ -918,14 +992,26 @@ async fn ensure_remote_control_monitor(
                     RemoteMonitorTurnGate::Busy => continue,
                     RemoteMonitorTurnGate::Stale => break,
                 }
-                let AgentEvent::Stream(StreamEvent::User {
-                    message,
-                    is_synthetic: false,
-                    ..
-                }) = &event
+                let AgentEvent::Stream(
+                    user @ StreamEvent::User {
+                        message,
+                        is_synthetic: false,
+                        ..
+                    },
+                ) = &event
                 else {
                     continue;
                 };
+                // A background sub-agent's own messages are not a prompt
+                // typed on the remote side.
+                if user.is_subagent_message() {
+                    continue;
+                }
+                // Nor is a task notification the CLI fed back to the model:
+                // that turn belongs to the detached-turn watcher.
+                if claudette::agent::detached_turn::is_task_notification(&message.content) {
+                    continue;
+                }
                 let Some(text) = user_visible_text(message) else {
                     continue;
                 };
@@ -946,6 +1032,7 @@ async fn ensure_remote_control_monitor(
                     output_tokens: None,
                     cache_read_tokens: None,
                     cache_creation_tokens: None,
+                    scheduled_task_id: None,
                 };
                 if let Ok(db) = Database::open(&db_path) {
                     let _ = db.insert_chat_message(&msg);
@@ -977,8 +1064,14 @@ async fn ensure_remote_control_monitor(
                     },
                 );
                 crate::tray::rebuild_tray(&app);
+                super::child_processes::watch(&app, &chat_session_id, pid, None);
                 remote_turn_active = true;
                 remote_user_msg_id = Some(msg.id);
+                factory_turn = Some(TurnObserver::for_session(&chat_session_id));
+                turn_usage = Some(TurnUsageTracker::for_running_session(
+                    &workspace_id,
+                    &chat_session_id,
+                ));
             }
 
             super::send::route_turn_control_request(&app, &workspace_id, &chat_session_id, &event)
@@ -1030,37 +1123,23 @@ async fn ensure_remote_control_monitor(
                     output_tokens: None,
                     cache_read_tokens: None,
                     cache_creation_tokens: None,
+                    scheduled_task_id: None,
                 };
                 let _ = db.insert_chat_message(&msg);
             }
 
-            if let AgentEvent::Stream(StreamEvent::Assistant { message }) = &event {
-                let full_text = extract_assistant_text(message);
-                if let Some(t) = extract_event_thinking(message) {
-                    pending_thinking = Some(match pending_thinking.take() {
-                        Some(mut existing) => {
-                            existing.push_str(&t);
-                            existing
-                        }
-                        None => t,
-                    });
-                }
-                if !full_text.trim().is_empty()
-                    && let Ok(db) = Database::open(&db_path)
-                {
-                    let msg = build_assistant_chat_message(BuildAssistantArgs {
-                        workspace_id: &workspace_id,
-                        chat_session_id: &chat_session_id,
-                        content: full_text,
-                        thinking: pending_thinking.take(),
-                        usage: latest_usage.take(),
-                        created_at: now_iso(),
-                    });
-                    let msg_id = msg.id.clone();
-                    if db.insert_chat_message(&msg).is_ok() {
-                        last_assistant_msg_id = Some(msg_id);
-                    }
-                }
+            if let Some(msg_id) = persist_main_chat_assistant(
+                &event,
+                PersistAssistantArgs {
+                    db_path: &db_path,
+                    workspace_id: &workspace_id,
+                    chat_session_id: &chat_session_id,
+                    pending_thinking: &mut pending_thinking,
+                    latest_usage: &mut latest_usage,
+                    created_at: now_iso(),
+                },
+            ) {
+                last_assistant_msg_id = Some(msg_id);
             }
 
             if let AgentEvent::Stream(StreamEvent::Result {
@@ -1112,8 +1191,15 @@ async fn ensure_remote_control_monitor(
                 }
             }
 
+            if let Some(turn) = factory_turn.as_mut() {
+                turn.observe(&event);
+            }
+            let usage_write = turn_usage
+                .as_mut()
+                .and_then(|usage| usage.on_event(&event, last_assistant_msg_id.as_deref()));
             let is_done = matches!(&event, AgentEvent::Stream(StreamEvent::Result { .. }));
             emit_agent_stream(&app, &workspace_id, &chat_session_id, event);
+            super::send::turn_usage::write_after_forward(usage_write, &app, &db_path);
 
             if is_done {
                 {
@@ -1126,12 +1212,22 @@ async fn ensure_remote_control_monitor(
                     }
                 }
                 crate::tray::rebuild_tray(&app);
+                // After `active_pid` is cleared, so the factory sees the
+                // session idle.
+                if let Some(turn) = factory_turn.take() {
+                    turn.finish(&app, &chat_session_id);
+                }
                 remote_turn_active = false;
                 remote_user_msg_id = None;
+                turn_usage = None;
                 last_assistant_msg_id = None;
                 pending_thinking = None;
                 latest_usage = None;
             }
+        }
+        // The stream closed mid remote turn: that turn ended too.
+        if let Some(turn) = factory_turn.take() {
+            turn.finish(&app, &chat_session_id);
         }
     });
 }
@@ -1362,6 +1458,7 @@ mod tests {
             created_at: "2026-05-08T00:00:00Z".to_string(),
             sort_order: 0,
             input_values: None,
+            sleeping: false,
         }
     }
 
@@ -1380,6 +1477,7 @@ mod tests {
             output_tokens: None,
             cache_read_tokens: None,
             cache_creation_tokens: None,
+            scheduled_task_id: None,
         }
     }
 

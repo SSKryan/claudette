@@ -5,67 +5,77 @@ description: Complete reference for all Claudette settings.
 
 Open settings with `⌘/Ctrl + ,` or from the sidebar. Settings are organized into sections.
 
-## General
+Open settings with `⌘/Ctrl + ,` or from the sidebar. The nav is grouped into **Agents**, **Workspaces**, **Interface**, and **System**. **Back to app** is at the top of the nav. A muted count next to a section shows how many of its settings differ from their defaults.
+
+## Finding and resetting settings
+
+- **Search all settings** looks across every setting, not just the open section. Matches are grouped by path (for example, "Agents › New chat defaults") and show the label, description, and current value. Click a result to open its section and highlight the row. Old section names still work as search terms (for example "Models" finds "Models and providers").
+- **Modified only** limits the page, or the search results, to settings that differ from their defaults, with a count.
+- A setting that has been changed shows a **Modified** tag and a **Reset** button that restores the default. Reset uses the same code path as changing the control.
+- The **All repositories** / repository scope switch appears only on pages that store settings per repository (**Pinned prompts**, and each repository page).
+- **Keyboard** keeps its own search for shortcuts.
+
+The sections below follow the nav order.
+
+## Agents
+
+### Models and providers
+
+Which agent backends are available, and how you sign in to them. The values new chats start with live under **New chat defaults**.
 
 | Setting | Description | Default |
 |---------|-------------|---------|
-| App version | Shows the installed version and an inline **Check for updates** button. When an update is available, **Install now** / **When idle** buttons replace it. | — |
-| Update channel | Build channel the updater follows: **Stable** or **Nightly**. Opting into Nightly is gated behind a confirmation dialog. Locked while an install is downloading or queued. | Stable |
-| Worktree base directory | Directory where new workspaces are created | `~/.claudette/workspaces` |
-| Archive on merge | Automatically archive a workspace when its pull request is merged. Only fires when the merge is attributable to that workspace — see [Auto-Archive on Merge](/claudette/features/scm-providers/#auto-archive-on-merge). | Off |
-| Claudette Terminal | Show a read-only terminal tab that mirrors workspace provisioning (env-providers + setup script), agent shell commands, and background task output. | On |
-| System tray | Enable/disable system tray integration | Enabled |
-| Tray icon style | Tray icon rendering: `Auto`, `Light`, `Dark`, or `Color`. Disabled when the system tray is off. | Auto |
-| Language | UI language: English, Spanish, Brazilian Portuguese, Japanese, Simplified Chinese, or German. See [Internationalization](/claudette/features/internationalization/). | English |
+| Agent providers | Show Ollama, OpenAI API, and custom providers in Settings > Models and the chat model picker. Ollama is auto-enabled when its daemon is detected unless manually disabled. Codex and Antigravity have their own switches. | On (turned on once at first launch; Off and unavailable in builds without agent provider support) |
+| Codex | Show `codex app-server --listen stdio://` support and seed Codex models into the picker. Independent from Agent providers. Auto-enabled when the `codex` CLI is detected unless manually turned off. | On |
+| Antigravity | Show the Antigravity CLI (`agy acp`) and its models in Settings > Models, the chat model picker, the new chat menu, and the Usage panel. Independent from Agent providers. Auto-enabled when the `agy` CLI is detected; turning it off by hand records an opt-out so detection leaves it off. | On (on upgrade, follows your previous Agent providers setting) |
+| Claude Code | Checks local Claude Code sign-in state with the official CLI. The refresh button performs an authenticated CLI validation request; sign-in runs `claude auth login`, streams progress back into Claudette, and accepts the pasted browser code when Claude Code asks for one. Used by chat and Usage panel auth failures. | — |
+| Agent backend cards | Enable, test, authenticate, and refresh model lists for built-in providers such as Claude Code, Codex, Antigravity, Ollama, and OpenAI API. | Provider-specific |
+| OpenAI API: endpoint name | The card is headed **API endpoints**; each tab carries its endpoint's name: "OpenAI API" for `api.openai.com`, otherwise taken from the Base URL's host. Click the name on the selected tab to rename it; it is also the group heading in the chat model picker. | `OpenAI API`, or the endpoint host |
+| OpenAI API: Protocol | Fixed to OpenAI Responses once the Base URL names `api.openai.com`. Otherwise **Auto-detect** checks whether the endpoint speaks Anthropic Messages (used directly by Claude Code) and otherwise uses OpenAI Responses through the gateway. Choose one to override. See [Protocol](/claudette/features/providers/openai-codex/#protocol). | Auto-detect |
+| OpenAI API: Models | Checklist of every model the endpoint reports. Unchecked models are left out of the chat model picker. Includes a filter, **Selected only**, **Select all** and **Select none**. See [Choosing which models appear in the picker](/claudette/features/providers/openai-codex/#choosing-which-models-appear-in-the-picker). | All checked |
+| OpenAI API: Add model ID | Adds a model id an OpenAI-compatible endpoint serves but does not report. Shown in the same list marked **Custom**, and kept across refreshes. | None |
+| API endpoints: tabs and **+** | Every API endpoint is a tab in the one **API endpoints** card. **+** adds an endpoint from a Base URL and API key, tested on add. Each has its own key, protocol and models; added ones have a **Remove** button. See [Several endpoints](/claudette/features/providers/openai-codex/#several-endpoints). | One endpoint |
+| Custom ACP agents | Add any local [Agent Client Protocol](https://agentclientprotocol.com) stdio CLI (presets for Gemini CLI, Goose, and OpenCode, or any custom command and arguments). Supports connectivity testing, ACP model discovery, manual fallback models, and removal. | None |
 
-## Apps
+See [Agent Configuration](/claudette/features/agent-configuration/) for detailed descriptions of each option.
 
-Controls for the workspace toolbar's **Open in app** menu (the split button that opens the workspace in an editor, file manager, terminal, or IDE). Claudette auto-detects installed apps; these settings tune how they're surfaced.
-
-| Setting | Description | Default |
-|---------|-------------|---------|
-| Default terminal | Terminal app used by **Open in Terminal** from workspace menus. Choose **Auto** to use the first detected terminal, or pick a specific detected terminal app. | Auto |
-| Open-in menu | Choose which detected apps appear directly in the **Open in app** menu, and reorder them. Apps moved out stay reachable under the menu's **More** flyout. Until you customize this, every detected app is shown; once customized, newly-installed apps are added under **More**. Use **Reset to default** to go back to showing everything. | Show all detected apps |
-
-## Models
+### New chat defaults
 
 Default values applied to all new agent sessions. Per-workspace overrides are available in the chat header.
 
 | Setting | Description | Default |
 |---------|-------------|---------|
-| Default model | Model for new chats (Opus 5, Sonnet 5, Haiku 4.5, Fable 5.1; older models such as Fable 5 / Fable 5 1M, Opus 4.8 / 4.7 / 4.6 / 4.5 and Sonnet 4.6 / 4.6 1M remain selectable behind the picker's "More" disclosure) | — |
-| Default effort / Codex intelligence | Claude models use effort levels (`auto`, `low`, `medium`, `high`, `xhigh`, `max` where supported). Codex uses intelligence levels (`low`, `medium`, `high`, `xhigh`). | Auto / High |
-| Default thinking | Enable extended thinking for Claude models. Codex does not expose a reasoning on/off toggle; use Codex intelligence instead. | Off |
-| Show thinking / reasoning blocks | Display Claude thinking blocks or Codex reasoning summaries in the chat UI. | Off |
-| Default plan mode | Start new sessions in plan mode. Claude-compatible sessions use Claude Code plan approval; Codex Native sessions use Codex plan collaboration mode. | Off |
+| Default model | Model for new chats (Opus 5.5, Sonnet 5, Haiku 4.5, Fable 5.2; older models such as Opus 5, Fable 5.1, Fable 5 / Fable 5 1M, Opus 4.8 / 4.7 / 4.6 / 4.5 and Sonnet 4.6 / 4.6 1M remain selectable behind the picker's "More" disclosure) | — |
+| Default effort / Codex intelligence | Claude models use effort levels (`auto`, `low`, `medium`, `high`, `xhigh`, `max` where supported). Codex and Antigravity use four levels (`low`, `medium`, `high`, `xhigh`). | Auto / High |
+| Default thinking | Enable extended thinking for Claude models. Codex and Antigravity do not expose a reasoning on/off toggle; use the effort / intelligence selector instead. | Off |
+| Show thinking / reasoning blocks | Display Claude thinking blocks, Codex reasoning summaries, or Antigravity thought chunks in the chat UI. | Off |
+| Default plan mode | Start new sessions in plan mode. Claude-compatible sessions use Claude Code plan approval; Codex Native sessions use Codex plan collaboration mode; Antigravity sessions use ACP `plan` mode. | Off |
 | Default fast mode | Start new sessions in fast mode | Off |
 | Team agents as session tabs | Open Claude Code team agents (`TeamCreate` + `Agent` with a team name) as separate Claudette chat session tabs. | On |
 | Use Claude Code with Chrome | Allow Claude Code to control your Chrome browser. Requires the Claude Code Chrome extension to be installed first. | Off |
-| Agent providers | Show Ollama, OpenAI API, and custom providers in Settings > Models and the chat model picker. Codex and Ollama are auto-enabled when detected unless manually disabled. | On |
-| Codex | Show `codex app-server --listen stdio://` support and seed Codex models into the picker. Independent from Agent providers. | On |
 | Default backend | Provider used for new chats. | `anthropic` |
-| Claude Code | Checks local Claude Code sign-in state with the official CLI. The refresh button performs an authenticated CLI validation request; sign-in runs `claude auth login`, streams progress back into Claudette, and accepts the pasted browser code when Claude Code asks for one. Used by chat and Usage-panel auth failures. | — |
-| Agent backend cards | Enable, test, authenticate, and refresh model lists for built-in providers such as Claude Code, Codex, Ollama, and OpenAI API. | Provider-specific |
 
 See [Agent Configuration](/claudette/features/agent-configuration/) for detailed descriptions of each option.
 
-## Experimental
+### Pinned prompts
+
+Manage [pinned prompts](/claudette/features/pinned-prompts/): reusable prompt snippets shown as pills above the composer. The page has two panes. The left list shows prompts in composer order, grouped as the selected repository's prompts, **All repositories**, and **Under More**; each row shows a behavior icon, the name, a summary such as "Sends · new chat · gpt-5-codex", and its slot (**Pill 1** to **Pill 5**, or **More**). The right pane edits the selected prompt and saves automatically. Use the scope switch at the top of the page to list a single repository's prompts together with the global ones; per-repository prompts are also reachable from **Settings > Repository**.
 
 | Setting | Description | Default |
 |---------|-------------|---------|
-| Claude Code Usage | Surface Claude Pro / Max subscription quotas (5-hour session, weekly all-model, weekly Sonnet/Opus, extra usage) in the composer's usage meter. The meter itself is always visible for Codex / OpenAI / OpenRouter / Ollama sessions (driven by local-aggregate token totals); this toggle only controls whether Claude-family sessions surface real subscription buckets versus a greyed-out click-to-enable affordance. Confirmation dialog warns about Anthropic ToS on enable. | Off |
+| New prompt | Starts an unsaved draft. It is created once it has a name and a prompt body. | — |
+| Name | Label shown on the composer pill. Must be unique within its scope (all repositories, or one repository). | — |
+| Available in | **All repositories** or a single repository. Chosen when creating a prompt; fixed afterwards. | All repositories |
+| Prompt body | Text sent when the pill is clicked. Supports the **/** slash command picker. | — |
+| When clicked | **Insert to edit** puts the text in the composer; **Send right away** sends it. | Insert to edit |
+| Runs in | **This chat**, or **A new chat**: a fresh session named after the prompt, instead of the one you clicked from. | This chat |
+| Model | Model to select before the prompt runs. `Inherit` leaves the target session's model alone. | Inherit |
+| Plan mode / Fast mode / Thinking / Claude in Chrome | Tri-state (`Inherit` / `On` / `Off`) overrides applied before the prompt runs. | Inherit |
+| Reorder | Drag a prompt, or use the up and down buttons. Order is kept within a scope and sets the pill order. | — |
+| Duplicate | Creates a copy with " copy" added to the name. | — |
+| Delete | Removes the prompt after a confirmation. | — |
 
-**Claude Code Plugins** and **Community** are their own settings sections (visible by default in the Settings sidebar) rather than flat toggle lists — see [Community Registry & Trust](/claudette/features/community-registry-trust/) for the Community section. Claude Remote Control is reached from the chat composer's overflow menu, not Settings. Legacy Experimental off values for these graduated features are ignored after upgrading and no longer hide their surfaces.
-
-## Automation
-
-Native agent wakeups and routines are managed by the scheduler described in [Agent Scheduling](/claudette/features/agent-scheduling/). The current surface is CLI and agent-tool driven; scheduled rows persist in the app database and re-arm when Claudette starts. Tasks whose workspace is archived or missing a worktree are paused with a visible reason rather than retried in the background.
-
-| Setting | Description | Default |
-|---------|-------------|---------|
-| Native scheduled routines | Agents can create one-shot wakeups and cron-style routines through the Claudette MCP bridge, and scripts can manage them with `claudette routine`. | On |
-
-## Claude CLI Flags
+### Claude CLI flags
 
 | Setting | Description | Default |
 |---------|-------------|---------|
@@ -78,117 +88,80 @@ Per-repo overrides are configured in **Settings > Repository > Claude CLI flags*
 
 See [Agent Configuration → Claude CLI Flags](/claudette/features/agent-configuration/#claude-cli-flags) for full details and the chat-header chip display.
 
-## Appearance
+### Documents
+
+Lets agents publish self-contained HTML documents you can reopen, search and ask them to revise. See [Documents](/claudette/features/documents/). Not available on Windows yet; the toggle is disabled there with the reason. Turning documents on, and the Claude artifacts choice, apply to sessions you start afterwards. Turning documents off also stops running agents from using the document tools. A change to **Allowed CDNs** applies the next time a document is opened. A modified row shows a **Reset** button.
 
 | Setting | Description | Default |
 |---------|-------------|---------|
-| Follow system | Match the OS light/dark appearance automatically. When on, separate **Dark theme** and **Light theme** pickers replace the single theme picker. | Off |
-| Color theme | Active color theme when not following the system (12 built-in + custom). | Default Dark |
-| Dark theme / Light theme | Theme used for the dark and light appearances when **Follow system** is on. | — |
-| UI font size | Interface font size. Also adjustable with `⌘/Ctrl + =` / `-` and the View menu. | 13px |
-| Terminal font size | Font size for terminal tabs (8–32px) | 11px |
-| Group adjacent tool calls | Collapse adjacent regular tool calls and Agent invocations into summary blocks that start collapsed (even while still running). Click a chevron to expand. Live Agent groups keep status / count / latest tool visible while collapsed (rendered below the header) so long runs remain glanceable. When off, every top-level tool call, Agent call, and thinking block is shown inline and always expanded. | On |
-| Extended tool call output | Add expandable, copyable input details under tool call rows. | Off |
-| Show running commands in sidebar | Surface in-progress shell commands for each workspace in the sidebar. | On |
-| Interface font | Sans-serif font for the UI. Pick a detected system font or **Custom…** to enter a font family name. | System default |
-| Monospace font | Monospace font for code, diffs, and the editor. Pick a detected system font or **Custom…**. | System default |
+| Let agents publish documents | Adds the document tools and a short nudge to every agent harness. Turning it off removes both from new sessions, and running agents get a `documents_disabled` error from the tools; documents you already have stay as they are and stay searchable and restorable in the library. | On |
+| Allowed CDNs | Hosts a document's scripts, styles, fonts and images may load from. Add a bare lowercase host name such as `cdn.example.com` (no `https://`, port or path); an invalid host is refused with a message and nothing is saved. Remove a chip to stop allowing that host. Reset restores the three defaults. | `cdn.jsdelivr.net`, `cdnjs.cloudflare.com`, `unpkg.com` |
+| When Claude Code can also publish artifacts | **Prefer Claudette documents** tells Claude Code to publish a document when it could publish either. **Let the agent choose** adds no guidance. **Turn Claude artifacts off** stops Claudette from enabling Claude Code's own artifact tools; a `CLAUDE_CODE_ARTIFACT` value you set yourself still wins. Disabled while document publishing is off, when Claude artifacts behave as before. | Prefer Claudette documents |
 
-See [Theming](/claudette/features/theming/) for details on built-in themes and creating custom themes.
+### Automation
 
-## Keyboard
-
-Use **Settings > Keyboard** to review, rebind, or disable keyboard shortcuts. Disabled and rebound shortcuts are reflected in tooltips, command-palette labels, and the [Keyboard Shortcuts](/claudette/features/keyboard-shortcuts/) reference.
+Native agent wakeups and routines are managed by the scheduler described in [Agent Scheduling](/claudette/features/agent-scheduling/). Monitor and manage them from the **Loops and Schedules** view (clock icon in the sidebar), the `claudette routine` CLI, or agent tools; scheduled rows persist in the app database and re-arm when Claudette starts. Tasks whose workspace is archived or missing a worktree are switched off with a visible reason rather than retried in the background — resume them from the view or with `claudette routine resume`.
 
 | Setting | Description | Default |
 |---------|-------------|---------|
-| Navigation shortcuts | Sidebar, diff panel, terminal panel, settings, fuzzy finder, command palette, tab, workspace, and project-jump shortcuts. | Platform defaults |
-| Terminal shortcuts | Terminal tab, pane split, pane focus, copy/paste, terminal panel focus, and terminal-only zoom shortcuts. `⌘/Ctrl + Shift + =` and `⌘/Ctrl + Shift + -` adjust only the terminal font size. | Platform defaults |
-| Voice shortcuts | Toggle recording and hold-to-talk shortcuts. | `⌘⇧M` / `Ctrl+Shift+M`; Right `⌥` on macOS for hold-to-talk |
+| Native scheduled routines | Agents can create one-shot wakeups and cron-style routines through the Claudette MCP bridge, and scripts can manage them with `claudette routine`. | On |
 
-## CLI
+### Experimental
 
 | Setting | Description | Default |
 |---------|-------------|---------|
-| Install CLI on PATH | Installs (or reinstalls / updates / uninstalls) the bundled `claudette` command-line client to a directory on your `PATH`. When the installed copy is stale, the button offers an **Update**. If the target directory isn't on `PATH`, a hint shows how to add it. | Not installed |
+| Claudette MCP | Let agents interact with you through Claudette's own UI: ask questions, request approval or feedback on a plan or decision, and present a conclusion of completed work, each shown as an interactive card in chat. Works across agent backends. | Off |
 
-See [CLI Client](/claudette/features/cli-client/) for what the `claudette` command can do.
+**Claude Code Plugins** and **Community** are their own settings sections, under **System** in the nav, rather than flat toggle lists — see [Community Registry & Trust](/claudette/features/community-registry-trust/) for the Community section. Claude Remote Control is reached from the chat composer's overflow menu, not Settings. Legacy Experimental off values for these graduated features are ignored after upgrading and no longer hide their surfaces.
 
-## Pinned Prompts
+## Workspaces
 
-Manage global [pinned prompts](/claudette/features/pinned-prompts/) — reusable prompt snippets available from the composer in every workspace. Per-repo pinned prompts are configured in **Settings > Repository**.
-
-Each prompt in the list has these controls:
+### Git and branches
 
 | Setting | Description | Default |
 |---------|-------------|---------|
-| Display name | Label shown on the composer pill. Must be unique within its scope (global or per-repo). | — |
-| Prompt body | Text sent when the pill is clicked. Supports the **/** slash command picker. | — |
-| Auto-send when clicked | Send immediately on click instead of inserting the text into the composer for editing. | Off |
-| Toolbar overrides | Tri-state (`Inherit` / `On` / `Off`) overrides for **Plan mode**, **Fast mode**, **Thinking**, and **Claude in Chrome**, applied before the prompt runs. | Inherit |
-| Open in a new tab | Run the prompt in a fresh chat session named after the prompt, instead of the tab it was clicked from. | Off |
-| Model | Model to select before the prompt runs. `Inherit` leaves the target session's model alone. | Inherit |
+| Branch prefix mode | How branches are prefixed: `username`, `custom`, or `none` | Username |
+| Custom branch prefix | Prefix string when mode is `custom` | — |
+| Auto-delete branch on archive | Delete local branch when archiving a workspace | — |
+| Auto-fix CI failures | Create a new agent session when a workspace's CI transitions from passing/running to failed. The session prompt includes failed checks and, when supported by the SCM provider, failed log output. | Off |
+| CI auto-fix model | Model used for auto-fix sessions. Leave unset to use the global default model. | Use default model |
+| CI auto-fix prompt template | Prompt template for the created session. Supports `{{failed_checks}}`, `{{failure_logs}}`, `{{branch}}`, `{{pr_title}}`, `{{pr_url}}`, `{{pr_number}}`, and `{{all_checks}}`. | Built-in template |
+| CI auto-fix cooldown | Minimum seconds between auto-fix session creations per workspace. Values are clamped to 60-3600. | 300 seconds |
+| Show open issues & PRs in project view | Surface open issues and pull requests from the resolved SCM provider on the repo overview screen. Requires a configured SCM provider (`scm-github`, `scm-gitlab`). See [Project view — Issues & PRs](project-view-issues-prs). | Off |
 
-## Notifications
+#### Branch Prefix Mode
 
-| Setting | Description | Default |
-|---------|-------------|---------|
-| Sound source | Where notification sounds come from: **System sounds** (your OS sound library) or **OpenPeon sound packs** (downloadable packs). | System sounds |
-| Active pack | When OpenPeon is selected, the sound pack used for event sounds. Manage packs via **Browse packs**. | — |
-| Volume | Playback volume for notification sounds (0–100%). | 100% |
-| Mute all sounds | Silence every notification sound without changing per-event selections. | Off |
-| Event sounds | Per-event sound selectors for **input required**, **plan needs review**, **agent finished**, **error**, and **session started**. Each row has a preview button. | Default |
-| Notification command | Custom shell command to run on notification | — |
+- **Username** — prefix with your git username (e.g., `sean/add-health-check`)
+- **Custom** — use a custom prefix (e.g., `feature/`, `fix/`)
+- **None** — no prefix, just the descriptive branch name
 
-### Notification Sound
+#### Auto-Delete on Archive
 
-Each agent event (input required, plan acknowledgment, task complete, error, session start) has its own sound selector. Choose from built-in sounds or your system's sound library:
+When enabled, archiving a workspace deletes its local branch, including commits that aren't merged anywhere, and removes the workspace instead of keeping it as archived, so it can't be restored. The sidebar menu shows **Archive and delete branch** in red while this is on.
 
-- **macOS**: System sounds from `/System/Library/Sounds/`
-- **Linux**: XDG sound theme sounds
+#### CI Auto-Fix
 
-Select **None** for an event to disable its sound, or use **Mute all sounds** to silence everything.
+When enabled, Claudette watches the SCM polling results for active workspaces. A new auto-fix session is created only after an observed transition to failed CI, not for a failure that was already present when polling first saw the workspace.
 
-### Notification Command
+GitHub and GitLab providers attempt to include failed log output in the prompt. Providers that do not implement log fetching still create the session with failed check names and links.
 
-Run a custom shell command when a notification fires. The standard [workspace environment variables](#environment-variables) are available, so your script can identify which workspace triggered the notification.
+### Factories
 
-**Example** — send a Slack message:
-
-```bash
-curl -X POST "$SLACK_WEBHOOK_URL" \
-  -d "{\"text\": \"Claudette: $CLAUDETTE_WORKSPACE_NAME needs attention\"}"
-```
-
-## Editor
+App-level recipe templates for [factories](/claudette/features/factories/): who does what, with which model and prompt. A factory's own recipe is edited from its header, see [Editing a recipe](/claudette/features/factories/#editing-a-recipe).
 
 | Setting | Description | Default |
 |---------|-------------|---------|
-| Git gutter base | Which revision the editor's git gutter compares your buffer against. `Last commit (HEAD)` shows uncommitted changes only; `Workspace branch base` shows every change made on this workspace's branch since it diverged from the repository's base branch (matches the [Changes panel](/claudette/features/diff-viewer/)). | Last commit (HEAD) |
-| Show minimap | Displays Monaco's scaled-down file overview along the right edge of the editor. | Off |
-| Reveal active file in Files tree | Auto-expands ancestor folders, highlights the active editor file, and scrolls it into view in the Files tree. | On |
+| Silence threshold (seconds) | How long a factory run can say nothing before it counts as silent and the factory nudges it. Saved when you leave the field. A value under 30 or over 86400 (one day) is refused with the reason shown, and the saved value stays. | 600 |
+| Recipe templates | The saved recipes, in order. The first one is the recipe a new factory starts from in a project whose `.claudette.json` has no `factory.recipe`, and it is marked **default**. Templates are also saved from a factory's recipe editor. | None (the built-in recipe) |
+| New template | Opens the recipe editor on the built-in recipe. Give the template a name and **Save template**; saving under an existing name replaces it. A recipe with problems cannot be saved. | — |
+| Edit | Opens a template in the editor. Saving under a different name adds a template and keeps the original. | — |
+| Delete | Removes a template after a confirming second click. | — |
 
-### Git Gutter Base
+### Repositories
 
-The git gutter is the colored marker column to the left of line numbers in the file editor. By default it compares your editor buffer against `HEAD`, so the markers reflect uncommitted changes only.
+Per-repository settings (setup and archive scripts, branch overrides, Claude CLI flag overrides, pinned prompts, and more) are documented in [Per-Repo Settings](/claudette/features/per-repo-settings/). Each registered repository has its own entry in the nav, under **Repositories**.
 
-If you'd rather see every change you've made in this workspace since branching from the repository's base branch, switch to **Workspace branch base**. This matches the view in the **Changes** panel.
-
-When the workspace is checked out on the base branch itself, "Workspace branch base" collapses to `HEAD`, so the gutter behaves identically. The setting is global — it applies to every workspace.
-
-## Diagnostics
-
-| Setting | Description | Default |
-|---------|-------------|---------|
-| Log level | File-log filter applied when `RUST_LOG` is unset. Bare levels are scoped to Claudette's crates so dependencies stay below debug/trace, with `mdns_sd` capped at `warn`. Restart required for changes to take effect. | `default` (`info,claudette=debug,claudette_tauri=debug,claudette_server=debug,mdns_sd=warn`) |
-| Frontend log verbosity | How much of the React side's `console.*` output is mirrored into the daily log. Live — no restart needed. | Errors only |
-| Reveal in file manager | Opens `~/.claudette/logs/` in the host file manager. | — |
-| Copy path | Copies the log directory path to the clipboard. | — |
-
-When `RUST_LOG` is set in the process's environment, the **Log level** select is disabled — the env var always wins. Uncaught browser errors and unhandled promise rejections are forwarded regardless of the **Frontend log verbosity** setting; the verbosity only gates the explicit `console.*` calls.
-
-See [Diagnostics & Logging](/claudette/features/diagnostics/) for the full pipeline (where logs go, JSON output, per-domain `RUST_LOG` filtering, multi-instance behavior, bug-report workflow).
-
-## Storage
+### Worktrees and storage
 
 | Setting | Description | Default |
 |---------|-------------|---------|
@@ -217,61 +190,9 @@ Each row in the cleanup modal also shows the on-disk size of its worktree (binar
 
 The same modal is reachable from the project dashboard's **ARCHIVED** section header and from each per-repo settings page's **Workspace cleanup** field. See [Bulk Cleanup of Archived Workspaces](/claudette/features/git-worktrees/#bulk-cleanup-of-archived-workspaces) for the full UI walkthrough and the matching CLI subcommand.
 
-## Git
+### Environment
 
-| Setting | Description | Default |
-|---------|-------------|---------|
-| Branch prefix mode | How branches are prefixed: `username`, `custom`, or `none` | Username |
-| Custom branch prefix | Prefix string when mode is `custom` | — |
-| Auto-delete branch on archive | Delete local branch when archiving a workspace | — |
-| Auto-fix CI failures | Create a new agent session when a workspace's CI transitions from passing/running to failed. The session prompt includes failed checks and, when supported by the SCM provider, failed log output. | Off |
-| CI auto-fix model | Model used for auto-fix sessions. Leave unset to use the global default model. | Use default model |
-| CI auto-fix prompt template | Prompt template for the created session. Supports `{{failed_checks}}`, `{{failure_logs}}`, `{{branch}}`, `{{pr_title}}`, `{{pr_url}}`, `{{pr_number}}`, and `{{all_checks}}`. | Built-in template |
-| CI auto-fix cooldown | Minimum seconds between auto-fix session creations per workspace. Values are clamped to 60-3600. | 300 seconds |
-| Show open issues & PRs in project view | Surface open issues and pull requests from the resolved SCM provider on the repo overview screen. Requires a configured SCM provider (`scm-github`, `scm-gitlab`). See [Project view — Issues & PRs](project-view-issues-prs). | Off |
-
-### Branch Prefix Mode
-
-- **Username** — prefix with your git username (e.g., `sean/add-health-check`)
-- **Custom** — use a custom prefix (e.g., `feature/`, `fix/`)
-- **None** — no prefix, just the descriptive branch name
-
-### Auto-Delete on Archive
-
-When enabled, archiving a workspace deletes the local branch — but only if the branch contains only checkpoint commits. If you've made manual commits on the branch, it will be preserved to prevent data loss.
-
-### CI Auto-Fix
-
-When enabled, Claudette watches the SCM polling results for active workspaces. A new auto-fix session is created only after an observed transition to failed CI, not for a failure that was already present when polling first saw the workspace.
-
-GitHub and GitLab providers attempt to include failed log output in the prompt. Providers that do not implement log fetching still create the session with failed check names and links.
-
-## Repository
-
-Per-repository settings are documented in [Per-Repo Settings](/claudette/features/per-repo-settings/).
-
-## Plugins
-
-| Setting | Description | Default |
-|---------|-------------|---------|
-| Built-in Claudette plugins | Toggle Rust-implemented Claudette tools such as file delivery. | Enabled |
-| Voice providers | Choose and prepare voice input providers. If a provider cannot load in the current build, the row shows its own error while the rest of the Plugins panel stays usable. | Platform-dependent |
-| Source control providers | Toggle bundled Lua SCM providers such as GitHub/GitLab. | Enabled |
-| Environment providers | Toggle bundled Lua environment activators such as direnv, mise, dotenv, and Nix devshell. | Enabled |
-| Env provider — Timeout (each env provider) | Maximum seconds to wait for a single env-provider invocation (`direnv export`, `mise env`, `nix print-dev-env`, etc.). Bumped from 30s to 120s in 0.24 — cold Nix flakes routinely run 60–120s. Range 5–600s. | 120 seconds |
-| Language grammars | Toggle bundled grammar plugins used by editor/chat highlighting. | Enabled |
-| Reload bundled plugins | Reseed bundled plugin files from the app bundle, preserving user-modified plugin files. | — |
-
-## Help
-
-| Setting | Description |
-|---------|-------------|
-| Version | Shows the installed Claudette version with a **View changelog** link to the matching GitHub release. |
-| Keyboard shortcuts | Opens the keyboard shortcuts reference modal. |
-| Documentation | Opens this documentation site. |
-| Report an issue | Opens the GitHub issue tracker. |
-
-## Environment Variables
+#### Environment variables
 
 Claudette sets the following `CLAUDETTE_*` environment variables in every subprocess it spawns — terminals, setup and archive scripts, the agent CLI, and notification commands.
 
@@ -284,9 +205,29 @@ Claudette sets the following `CLAUDETTE_*` environment variables in every subpro
 | `CLAUDETTE_DEFAULT_BRANCH` | Default branch name | `main` |
 | `CLAUDETTE_BRANCH_NAME` | Workspace branch name | `sean/fix-auth-bug` |
 
+Agent processes (Claude Code, Codex and Antigravity chats) also get two chat-scoped variables. Shell commands run by Claude Code and Antigravity (`agy acp`) inherit them, and Codex receives them as described below. When Antigravity's terminal sandbox is active, shell commands still inherit the variables, but the sandbox blocks access to Claudette's data directory and IPC socket, so `claudette agent run` degrades to running untracked unless the command runs unsandboxed.
+
+| Variable | Description | Example |
+|----------|-------------|---------|
+| `CLAUDETTE_CHAT_SESSION_ID` | ID of the chat the agent belongs to | `5f0c9e2a-...` |
+| `CLAUDETTE_CHILD_AUTH` | Credential that lets commands in this chat register runs with Claudette. Valid only for this chat and only until Claudette quits; never stored. | 64 hex characters |
+
+For Codex chats, Claudette passes the workspace variables and these two through Codex's `shell_environment_policy.set`, so they reach Codex shell commands even when your Codex config limits which variables it inherits. The workspace variables are set when the Codex app server starts. The two chat variables are set on each Codex thread instead, so the credential never appears on the app server's command line, where other users of the machine could read it. Your own `shell_environment_policy` settings still apply.
+
+Agent sessions in the desktop app also get these:
+
+| Variable | Description | Example |
+|----------|-------------|---------|
+| `CLAUDETTE_SESSION_ID` | The chat session the agent runs in | `9f8e7d6c-...` |
+| `CLAUDETTE_FACTORY_ID` | The [factory](/claudette/features/factories/) the session's run belongs to. Set only for factory runs. | `5a4b3c2d-...` |
+| `CLAUDETTE_FACTORY_RUN_ID` | The factory run | `1e2f3a4b-...` |
+| `CLAUDETTE_FACTORY_ROLE` | The run's recipe role id | `implement-routine` |
+
+They are fixed when the agent process starts. A fix round sent into a worker's running session keeps the original run's values, so identify the session with `CLAUDETTE_SESSION_ID`.
+
 These are useful in [setup scripts](/claudette/features/per-repo-settings/#setup-script), [archive scripts](/claudette/features/per-repo-settings/#archive-script), [notification commands](#notification-command), and any tools you run in the [integrated terminal](/claudette/features/integrated-terminal/).
 
-### Shell environment
+#### Shell environment
 
 The **Shell environment** card shows env vars Claudette captured from your interactive shell init (`.zshrc`, `.bashrc`, `.zprofile`, etc.). See [Shell environment](/claudette/features/shell-environment/) for the full feature page.
 
@@ -296,3 +237,164 @@ The **Shell environment** card shows env vars Claudette captured from your inter
 | Show / Hide (per row) | Toggle reveal of a captured variable's value. Values are masked by default. | Masked |
 | Additional deny patterns | Newline-separated glob list. Names matching any pattern are not forwarded to subprocesses. | empty |
 | Disable shell-env entirely | Stops forwarding any captured shell vars. Per-project env-providers (direnv, mise, etc.) continue to work. | Off |
+
+## Interface
+
+### Appearance
+
+| Setting | Description | Default |
+|---------|-------------|---------|
+| Follow system | Match the OS light/dark appearance automatically. When on, separate **Dark theme** and **Light theme** pickers replace the single theme picker. | Off |
+| Color theme | Active color theme when not following the system (12 built-in + custom). | Default Dark |
+| Dark theme / Light theme | Theme used for the dark and light appearances when **Follow system** is on. | — |
+| UI font size | Interface font size. Also adjustable with `⌘/Ctrl + =` / `-` and the View menu. | 13px |
+| Terminal font size | Font size for terminal tabs (8–32px) | 11px |
+| Group adjacent tool calls | Collapse adjacent regular tool calls into summary blocks that start collapsed (even while still running); the collapsed header lists which tools ran (e.g. `Read ×3 · Edit · Bash`). Click a chevron to expand. Each Agent call gets its own collapsible block whose status glyph, call count, token and duration usage stay visible while collapsed — before and after the turn ends — and two or more consecutive Agent calls roll up under one "N agents" header with per-state counts. When off, every top-level tool call, Agent call, and thinking block is shown inline and always expanded. | On |
+| Extended tool call output | Add expandable, copyable input details under tool call rows. | Off |
+| Draw data blocks | Lets agents show metrics, charts, tables and status lists in chat. Off shows the raw JSON and stops prompting agents to use them. See [Data blocks in chat](/claudette/features/agent-configuration/#data-blocks-in-chat). | On |
+| Show running commands in sidebar | Surface in-progress shell commands for each workspace in the sidebar. Also toggled from the sidebar's view menu under **Row display → Running commands**. | Off |
+| Interface font | Sans-serif font for the UI. Pick a detected system font or **Custom…** to enter a font family name. | System default |
+| Monospace font | Monospace font for code, diffs, and the editor. Pick a detected system font or **Custom…**. | System default |
+
+When the theme is light or dark (including a custom theme's `color-scheme`), Claudette also sets the native window theme to match, so window chrome, native dialogs and sandboxed documents follow the app theme rather than the OS. With **Follow system** on, the override is cleared and the OS setting applies.
+
+See [Theming](/claudette/features/theming/) for details on built-in themes and creating custom themes.
+
+### Editor
+
+| Setting | Description | Default |
+|---------|-------------|---------|
+| Git gutter base | Which revision the editor's git gutter compares your buffer against. `Last commit (HEAD)` shows uncommitted changes only; `Workspace branch base` shows every change made on this workspace's branch since it diverged from the repository's base branch (matches the [Changes panel](/claudette/features/diff-viewer/)). | Last commit (HEAD) |
+| Show minimap | Displays Monaco's scaled-down file overview along the right edge of the editor. | Off |
+| Reveal active file in Files tree | Auto-expands ancestor folders, highlights the active editor file, and scrolls it into view in the Files tree. | On |
+
+#### Git Gutter Base
+
+The git gutter is the colored marker column to the left of line numbers in the file editor. By default it compares your editor buffer against `HEAD`, so the markers reflect uncommitted changes only.
+
+If you'd rather see every change you've made in this workspace since branching from the repository's base branch, switch to **Workspace branch base**. This matches the view in the **Changes** panel.
+
+When the workspace is checked out on the base branch itself, "Workspace branch base" collapses to `HEAD`, so the gutter behaves identically. The setting is global — it applies to every workspace.
+
+### Keyboard
+
+Use **Settings > Keyboard** to review, rebind, or disable keyboard shortcuts. Disabled and rebound shortcuts are reflected in tooltips, command-palette labels, and the [Keyboard Shortcuts](/claudette/features/keyboard-shortcuts/) reference.
+
+| Setting | Description | Default |
+|---------|-------------|---------|
+| Navigation shortcuts | Sidebar, diff panel, terminal view, settings, fuzzy finder, command palette, tab, workspace, and project-jump shortcuts. | Platform defaults |
+| Terminal shortcuts | Terminal tab, pane split, pane focus, copy/paste, terminal panel focus, and terminal-only zoom shortcuts. `⌘/Ctrl + Shift + =` and `⌘/Ctrl + Shift + -` adjust only the terminal font size. | Platform defaults |
+| Voice shortcuts | Toggle recording and hold-to-talk shortcuts. | `⌘⇧M` / `Ctrl+Shift+M`; Right `⌥` on macOS for hold-to-talk |
+
+### Notifications and sounds
+
+| Setting | Description | Default |
+|---------|-------------|---------|
+| Sound source | Where notification sounds come from: **System sounds** (your OS sound library) or **OpenPeon sound packs** (downloadable packs). | System sounds |
+| Active pack | When OpenPeon is selected, the sound pack used for event sounds. Manage packs via **Browse packs**. | — |
+| Volume | Playback volume for notification sounds (0–100%). | 100% |
+| Mute all sounds | Silence every notification sound without changing per-event selections. | Off |
+| Factory subagent notifications | Play sounds, show OS notifications, mark worker workspaces unread, and update tray attention for individual factory workers and reviewers. When off, only the lead and factory milestones notify you. | Off |
+| Event sounds | Per-event sound selectors for **input required**, **plan needs review**, **agent finished**, **error**, and **session started**. Each row has a preview button. | Default |
+| Notification command | Custom shell command to run on notification | — |
+
+#### Notification Sound
+
+Each agent event (input required, plan acknowledgment, task complete, error, session start) has its own sound selector. Choose from built-in sounds or your system's sound library:
+
+- **macOS**: System sounds from `/System/Library/Sounds/`
+- **Linux**: XDG sound theme sounds
+
+Select **None** for an event to disable its sound, or use **Mute all sounds** to silence everything.
+
+#### Notification Command
+
+Run a custom shell command when a notification fires. The standard [workspace environment variables](#environment-variables) are available, so your script can identify which workspace triggered the notification.
+
+**Example** — send a Slack message:
+
+```bash
+curl -X POST "$SLACK_WEBHOOK_URL" \
+  -d "{\"text\": \"Claudette: $CLAUDETTE_WORKSPACE_NAME needs attention\"}"
+```
+
+## System
+
+### General and updates
+
+| Setting | Description | Default |
+|---------|-------------|---------|
+| App version | Shows the installed version and an inline **Check for updates** button. When an update is available, **Install now** / **When idle** buttons replace it. | — |
+| Update channel | Build channel the updater follows: **Stable** or **Nightly**. Opting into Nightly is gated behind a confirmation dialog. Locked while an install is downloading or queued. | Stable |
+| Worktree base directory | Directory where new workspaces are created | `~/.claudette/workspaces` |
+| Archive on merge | Automatically archive a workspace when its pull request is merged. Only fires when the merge is attributable to that workspace — see [Auto-Archive on Merge](/claudette/features/scm-providers/#auto-archive-on-merge). | Off |
+| Claudette Terminal | Show a read-only terminal tab that mirrors workspace provisioning (env-providers + setup script), agent shell commands, and background task output. The tab joins the workspace tab strip when a setup script starts, or when you open a background process from the Agents panel. | On |
+| System tray | Enable/disable system tray integration | Enabled |
+| Tray icon style | Tray icon rendering: `Auto`, `Light`, `Dark`, or `Color`. Disabled when the system tray is off. | Auto |
+| Language | UI language: English, Spanish, Brazilian Portuguese, Japanese, Simplified Chinese, German, or French. See [Internationalization](/claudette/features/internationalization/). | English |
+
+### Apps
+
+Controls for the workspace toolbar's **Open in app** menu (the split button that opens the workspace in an editor, file manager, terminal, or IDE). Claudette auto-detects installed apps; these settings tune how they're surfaced.
+
+| Setting | Description | Default |
+|---------|-------------|---------|
+| Default terminal | Terminal app used by **Open in Terminal** from workspace menus. Choose **Auto** to use the first detected terminal, or pick a specific detected terminal app. | Auto |
+| Open-in menu | Choose which detected apps appear directly in the **Open in app** menu, and reorder them. Apps moved out stay reachable under the menu's **More** flyout. Until you customize this, every detected app is shown; once customized, newly-installed apps are added under **More**. Use **Reset to default** to go back to showing everything. | Show all detected apps |
+
+### Command line
+
+| Setting | Description | Default |
+|---------|-------------|---------|
+| Install CLI on PATH | Installs (or reinstalls / updates / uninstalls) the bundled `claudette` command-line client to a directory on your `PATH`. When the installed copy is stale, the button offers an **Update**. If the target directory isn't on `PATH`, a hint shows how to add it. | Not installed |
+
+See [CLI Client](/claudette/features/cli-client/) for what the `claudette` command can do.
+
+### Relay
+
+| Setting | Description | Default |
+|---------|-------------|---------|
+| Use a relay | Turns the optional [relay](/claudette/features/relay/) on. When off, nothing relay-related runs at launch or later. Turning it off ends relayed sessions and disconnects from the relay. | Off |
+| Relay URL | The relay's origin, for example `https://relay.example.com` (`http://` only for `localhost`). Saved in canonical form; changing it reconnects to the new relay. | Empty |
+| Direct connections | Lets a relayed session move to a direct connection when both machines can reach each other. Works on relays and app versions that support it. Takes effect at once: if this machine is serving through the relay, it reconnects to open or close its direct listener, which ends sessions open to it. | On |
+| Status | The relay's version, protocol, offered features (invite codes, single sign-on, relayed sessions, direct connections, teams) and this device's connection. | — |
+| Sign in | Invite code (with your name) or single sign-on in the browser, shown only when the relay offers them; or **Add to an existing account** with a code from another of your devices. Shows this device's fingerprint. | — |
+| Account | Account name and fingerprint, this device's fingerprint, and **Sign out**, which removes this device from the account and replaces its relay key. | — |
+| Remove relay from this device | Shown whenever this device holds account data from a relay, even with the relay off. Works offline, after a confirmation: deletes this device's relay key, tokens and account data, and resets the relay settings. Offered automatically when the relay refuses **Sign out**. The device stays in your account until another device removes it. | — |
+| Devices asking to join | Each request shows the new device's fingerprint to compare before **Fingerprints match, approve** or **Deny**. | — |
+| Your devices | Every device in the account with presence and fingerprint. **Remove** revokes a device at once. | — |
+| Add a device | **Show a code** shows a one-time code and its link as a QR code (10 minutes), hidden once it expires; **Code for a headless server** lasts 60 minutes. **Withdraw** cancels it. | — |
+
+### Plugins
+
+| Setting | Description | Default |
+|---------|-------------|---------|
+| Built-in Claudette plugins | Toggle Rust-implemented Claudette tools such as file delivery. | Enabled |
+| Voice providers | Choose and prepare voice input providers. If a provider cannot load in the current build, the row shows its own error while the rest of the Plugins panel stays usable. | Platform-dependent |
+| Source control providers | Toggle bundled Lua SCM providers such as GitHub/GitLab. | Enabled |
+| Environment providers | Toggle bundled Lua environment activators such as direnv, mise, dotenv, and Nix devshell. | Enabled |
+| Env provider — Timeout (each env provider) | Maximum seconds to wait for a single env-provider invocation (`direnv export`, `mise env`, `nix print-dev-env`, etc.). Bumped from 30s to 120s in 0.24 — cold Nix flakes routinely run 60–120s. Range 5–600s. | 120 seconds |
+| Language grammars | Toggle bundled grammar plugins used by editor/chat highlighting. | Enabled |
+| Reload bundled plugins | Reseed bundled plugin files from the app bundle, preserving user-modified plugin files. | — |
+
+### Diagnostics
+
+| Setting | Description | Default |
+|---------|-------------|---------|
+| Log level | File-log filter applied when `RUST_LOG` is unset. Bare levels are scoped to Claudette's crates so dependencies stay below debug/trace, with `mdns_sd` capped at `warn`. Restart required for changes to take effect. | `default` (`info,claudette=debug,claudette_tauri=debug,claudette_server=debug,mdns_sd=warn`) |
+| Frontend log verbosity | How much of the React side's `console.*` output is mirrored into the daily log. Live — no restart needed. | Errors only |
+| Reveal in file manager | Opens `~/.claudette/logs/` in the host file manager. | — |
+| Copy path | Copies the log directory path to the clipboard. | — |
+
+When `RUST_LOG` is set in the process's environment, the **Log level** select is disabled — the env var always wins. Uncaught browser errors and unhandled promise rejections are forwarded regardless of the **Frontend log verbosity** setting; the verbosity only gates the explicit `console.*` calls.
+
+See [Diagnostics & Logging](/claudette/features/diagnostics/) for the full pipeline (where logs go, JSON output, per-domain `RUST_LOG` filtering, multi-instance behavior, bug-report workflow).
+
+### Help
+
+| Setting | Description |
+|---------|-------------|
+| Version | Shows the installed Claudette version with a **View changelog** link to the matching GitHub release. |
+| Keyboard shortcuts | Opens the keyboard shortcuts reference modal. |
+| Documentation | Opens this documentation site. |
+| Report an issue | Opens the GitHub issue tracker. |

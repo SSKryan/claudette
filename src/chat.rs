@@ -20,7 +20,9 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::agent::{AssistantMessage, CompactMetadata, ContentBlock, TokenUsage};
+use crate::agent::{
+    AgentEvent, AssistantMessage, CompactMetadata, ContentBlock, StreamEvent, TokenUsage,
+};
 use crate::db::Database;
 use crate::model::{ChatMessage, ChatRole, ConversationCheckpoint};
 use crate::permissions::is_bypass_tools;
@@ -40,6 +42,7 @@ pub struct SessionFlags<'a> {
     pub fast_mode: bool,
     pub disable_1m_context: bool,
     pub backend_hash: &'a str,
+    pub additional_dirs: &'a [String],
 }
 
 /// Flags the next turn is asking for. Compared against [`SessionFlags`] to
@@ -50,6 +53,7 @@ pub struct RequestedFlags<'a> {
     pub fast_mode: bool,
     pub disable_1m_context: bool,
     pub backend_hash: &'a str,
+    pub additional_dirs: &'a [String],
 }
 
 /// Detect whether the persistent session's spawn-time flags have drifted
@@ -72,6 +76,7 @@ pub fn persistent_session_flags_drifted(
         || session.fast_mode != requested.fast_mode
         || session.disable_1m_context != requested.disable_1m_context
         || session.backend_hash != requested.backend_hash
+        || session.additional_dirs != requested.additional_dirs
         || (session.plan_mode && session.exited_plan)
 }
 
@@ -96,6 +101,9 @@ pub fn persistent_session_flags_drifted(
 /// that just had its plan approved would still deny every mutating tool
 /// for the remainder of the current turn.
 ///
+/// A `review` session's Bash call that is one plain `gh` or `git` read
+/// ([`crate::permissions::is_review_read_command`]) → allow, plan mode or not.
+///
 /// Otherwise (standard/readonly, or plan-mode genuinely active) → deny with
 /// a message that names the escalation path; the model paraphrases this
 /// string to the user.
@@ -112,15 +120,30 @@ pub fn build_permission_response(
 ) -> Value {
     let bypass = is_bypass_tools(session_allowed_tools);
     let plan_active = session_plan_mode && !session_exited_plan;
-    if bypass && !plan_active {
+    // A review spawn's `Bash` ask rule sends every Bash call here, including
+    // the `gh` and `git` reads its level grants (D39). Allow exactly those,
+    // plan mode or not: they only print.
+    let review_read = crate::permissions::is_review_tools(session_allowed_tools)
+        && tool_name == "Bash"
+        && original_input
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(crate::permissions::is_review_read_command);
+    if (bypass && !plan_active) || review_read {
         serde_json::json!({
             "behavior": "allow",
             "updatedInput": original_input,
         })
     } else {
-        let msg = format!(
-            "{tool_name} isn't enabled at the current permission level. Switch to 'full' in the chat toolbar (or run /permissions full) to allow it."
-        );
+        // The session state carries no level, so the reviewer wording keys
+        // on the review tool list. Wording only: the deny is the same.
+        let msg = if crate::permissions::is_review_tools(session_allowed_tools) {
+            format!("{tool_name} is not available to reviewers.")
+        } else {
+            format!(
+                "{tool_name} isn't enabled at the current permission level. Switch to 'full' in the chat toolbar (or run /permissions full) to allow it."
+            )
+        };
         serde_json::json!({
             "behavior": "deny",
             "message": msg,
@@ -169,6 +192,80 @@ pub fn extract_event_thinking(message: &AssistantMessage) -> Option<String> {
     } else {
         Some(parts.join(""))
     }
+}
+
+/// The assistant message this event contributes to the main chat transcript.
+///
+/// `None` for non-assistant events and for messages Claude Code produced
+/// inside a sub-agent (`parent_tool_use_id` set): a sub-agent's text,
+/// including its final report, belongs to the Agent tool widget, not to the
+/// main chat, and must not be persisted, attached to the parent's thinking,
+/// or used as the parent turn's cost/checkpoint anchor.
+pub fn main_chat_assistant_message(event: &AgentEvent) -> Option<&AssistantMessage> {
+    match event {
+        AgentEvent::Stream(stream @ StreamEvent::Assistant { message, .. })
+            if !stream.is_subagent_message() =>
+        {
+            Some(message)
+        }
+        _ => None,
+    }
+}
+
+/// Per-turn inputs for [`persist_main_chat_assistant`]. The two buffers are
+/// the caller's running turn state: thinking from thinking-only events
+/// waiting for a text-bearing message, and the latest `MessageDelta` usage.
+pub struct PersistAssistantArgs<'a> {
+    pub db_path: &'a Path,
+    pub workspace_id: &'a str,
+    pub chat_session_id: &'a str,
+    pub pending_thinking: &'a mut Option<String>,
+    pub latest_usage: &'a mut Option<TokenUsage>,
+    pub created_at: String,
+}
+
+/// Persist a main-session assistant message as a chat message row.
+///
+/// The CLI may fire several assistant events per turn (thinking-only, then
+/// text), so thinking accumulates in `pending_thinking` and a row is written
+/// only when text arrives. Sub-agent messages are ignored entirely (see
+/// [`main_chat_assistant_message`]). Returns the inserted row's id, which
+/// the caller keeps as the turn's `last_assistant_msg_id`.
+pub fn persist_main_chat_assistant(
+    event: &AgentEvent,
+    args: PersistAssistantArgs<'_>,
+) -> Option<String> {
+    let message = main_chat_assistant_message(event)?;
+    let full_text = extract_assistant_text(message);
+    if let Some(t) = extract_event_thinking(message) {
+        match args.pending_thinking {
+            Some(existing) => {
+                if !existing.is_empty()
+                    && !t.is_empty()
+                    && !existing.ends_with('\n')
+                    && !t.starts_with('\n')
+                {
+                    existing.push_str("\n\n");
+                }
+                existing.push_str(&t);
+            }
+            None => *args.pending_thinking = Some(t),
+        }
+    }
+    if full_text.trim().is_empty() {
+        return None;
+    }
+    let db = Database::open(args.db_path).ok()?;
+    let msg = build_assistant_chat_message(BuildAssistantArgs {
+        workspace_id: args.workspace_id,
+        chat_session_id: args.chat_session_id,
+        content: full_text,
+        thinking: args.pending_thinking.take(),
+        usage: args.latest_usage.take(),
+        created_at: args.created_at,
+    });
+    db.insert_chat_message(&msg).ok()?;
+    Some(msg.id)
 }
 
 // ---------------------------------------------------------------------------
@@ -256,6 +353,7 @@ pub fn build_assistant_chat_message(args: BuildAssistantArgs<'_>) -> ChatMessage
         cache_creation_tokens: usage
             .as_ref()
             .and_then(|u| u.cache_creation_input_tokens.map(|n| n as i64)),
+        scheduled_task_id: None,
     }
 }
 
@@ -289,6 +387,7 @@ pub fn build_compaction_sentinel(
         output_tokens: None,
         cache_read_tokens: Some(meta.post_tokens as i64),
         cache_creation_tokens: None,
+        scheduled_task_id: None,
     }
 }
 
@@ -481,6 +580,7 @@ mod tests {
             fast_mode: false,
             disable_1m_context: false,
             backend_hash: "",
+            additional_dirs: &[],
         }
     }
 
@@ -491,6 +591,7 @@ mod tests {
             fast_mode: false,
             disable_1m_context: false,
             backend_hash: "",
+            additional_dirs: &[],
         }
     }
 
@@ -602,6 +703,7 @@ mod tests {
                 fast_mode: false,
                 disable_1m_context: false,
                 backend_hash: "",
+                additional_dirs: &[],
             },
             RequestedFlags {
                 plan_mode: false,
@@ -609,6 +711,7 @@ mod tests {
                 fast_mode: false,
                 disable_1m_context: true,
                 backend_hash: "",
+                additional_dirs: &[],
             },
         ));
         assert!(persistent_session_flags_drifted(
@@ -619,6 +722,7 @@ mod tests {
                 fast_mode: false,
                 disable_1m_context: true,
                 backend_hash: "",
+                additional_dirs: &[],
             },
             RequestedFlags {
                 plan_mode: false,
@@ -626,6 +730,7 @@ mod tests {
                 fast_mode: false,
                 disable_1m_context: false,
                 backend_hash: "",
+                additional_dirs: &[],
             },
         ));
     }
@@ -641,6 +746,7 @@ mod tests {
                 fast_mode: false,
                 disable_1m_context: true,
                 backend_hash: "",
+                additional_dirs: &[],
             },
             RequestedFlags {
                 plan_mode: false,
@@ -648,6 +754,7 @@ mod tests {
                 fast_mode: false,
                 disable_1m_context: true,
                 backend_hash: "",
+                additional_dirs: &[],
             },
         ));
     }
@@ -663,6 +770,7 @@ mod tests {
                 fast_mode: false,
                 disable_1m_context: false,
                 backend_hash: "",
+                additional_dirs: &[],
             },
             RequestedFlags {
                 plan_mode: false,
@@ -670,6 +778,7 @@ mod tests {
                 fast_mode: true,
                 disable_1m_context: false,
                 backend_hash: "",
+                additional_dirs: &[],
             },
         ));
     }
@@ -685,6 +794,7 @@ mod tests {
                 fast_mode: false,
                 disable_1m_context: false,
                 backend_hash: "anthropic",
+                additional_dirs: &[],
             },
             RequestedFlags {
                 plan_mode: false,
@@ -692,6 +802,51 @@ mod tests {
                 fast_mode: false,
                 disable_1m_context: false,
                 backend_hash: "ollama",
+                additional_dirs: &[],
+            },
+        ));
+    }
+
+    #[test]
+    fn drift_when_additional_dirs_change() {
+        let tools = s(&["Read"]);
+        let dirs = s(&["/extra/a"]);
+        assert!(persistent_session_flags_drifted(
+            SessionFlags {
+                plan_mode: false,
+                allowed_tools: &tools,
+                exited_plan: false,
+                fast_mode: false,
+                disable_1m_context: false,
+                backend_hash: "",
+                additional_dirs: &[],
+            },
+            RequestedFlags {
+                plan_mode: false,
+                allowed_tools: &tools,
+                fast_mode: false,
+                disable_1m_context: false,
+                backend_hash: "",
+                additional_dirs: &dirs,
+            },
+        ));
+        assert!(!persistent_session_flags_drifted(
+            SessionFlags {
+                plan_mode: false,
+                allowed_tools: &tools,
+                exited_plan: false,
+                fast_mode: false,
+                disable_1m_context: false,
+                backend_hash: "",
+                additional_dirs: &dirs,
+            },
+            RequestedFlags {
+                plan_mode: false,
+                allowed_tools: &tools,
+                fast_mode: false,
+                disable_1m_context: false,
+                backend_hash: "",
+                additional_dirs: &dirs,
             },
         ));
     }
@@ -760,10 +915,61 @@ mod tests {
         assert_eq!(response["behavior"], "deny");
     }
 
+    /// A review spawn asks for every Bash call, so the handler is the only
+    /// place its `gh` and `git` reads can be allowed: exactly those, plan
+    /// mode or not, only in a review session, and nothing else.
+    #[test]
+    fn permission_response_allows_only_review_reads() {
+        let review = crate::permissions::tools_for_level("review");
+        let bash = |cmd: &str| json!({ "command": cmd, "description": "d" });
+        for (plan_mode, exited) in [(false, false), (true, false), (true, true)] {
+            for cmd in ["gh pr diff 12 --name-only", "git diff --stat main...HEAD"] {
+                let input = bash(cmd);
+                let response =
+                    build_permission_response(&review, plan_mode, exited, "Bash", &input);
+                assert_eq!(response["behavior"], "allow", "plan={plan_mode} {cmd}");
+                assert_eq!(response["updatedInput"], input);
+            }
+        }
+        for cmd in [
+            "gh pr view 1; touch x",
+            "gh pr view --web",
+            "git diff --output=x",
+            "git -c core.pager=sh log",
+            "ls",
+        ] {
+            let response = build_permission_response(&review, false, false, "Bash", &bash(cmd));
+            assert_eq!(response["behavior"], "deny", "{cmd}");
+            assert_eq!(response["message"], "Bash is not available to reviewers.");
+        }
+        // Only Bash, only a string command, only the review list.
+        let gh = bash("gh pr view 1");
+        for tool in ["PowerShell", "Write", "mcp__x__y"] {
+            let response = build_permission_response(&review, false, false, tool, &gh);
+            assert_eq!(response["behavior"], "deny", "{tool}");
+        }
+        let response =
+            build_permission_response(&review, false, false, "Bash", &json!({ "command": 1 }));
+        assert_eq!(response["behavior"], "deny");
+        let response = build_permission_response(&review, false, false, "Bash", &json!({}));
+        assert_eq!(response["behavior"], "deny");
+        // Only a review session: the same reads are denied at other levels.
+        for level in ["readonly", "standard"] {
+            let tools = crate::permissions::tools_for_level(level);
+            for input in [gh.clone(), bash("git diff")] {
+                let response = build_permission_response(&tools, false, false, "Bash", &input);
+                assert_eq!(response["behavior"], "deny", "{level} {input}");
+            }
+        }
+    }
+
     // -- Assistant content extraction --------------------------------------
 
     fn msg(blocks: Vec<ContentBlock>) -> AssistantMessage {
-        AssistantMessage { content: blocks }
+        AssistantMessage {
+            content: blocks,
+            model: None,
+        }
     }
 
     #[test]
@@ -1080,5 +1286,92 @@ mod tests {
         let db = crate::db::Database::open(&db_path).unwrap();
         let row = db.latest_checkpoint("ws-1").unwrap().expect("row present");
         assert!(!row.has_file_state, "DB-derived value agrees with payload");
+    }
+
+    // -- Main-chat assistant persistence -----------------
+
+    fn assistant_event(blocks: Vec<ContentBlock>, parent: Option<&str>) -> AgentEvent {
+        AgentEvent::Stream(StreamEvent::Assistant {
+            message: AssistantMessage {
+                content: blocks,
+                model: None,
+            },
+            parent_tool_use_id: parent.map(str::to_string),
+        })
+    }
+
+    fn text(t: &str) -> ContentBlock {
+        ContentBlock::Text { text: t.into() }
+    }
+
+    fn thinking(t: &str) -> ContentBlock {
+        ContentBlock::Thinking { thinking: t.into() }
+    }
+
+    #[test]
+    fn main_chat_assistant_message_skips_subagent_messages() {
+        let main = assistant_event(vec![text("parent")], None);
+        let sub = assistant_event(vec![text("report")], Some("toolu_agent"));
+        assert!(main_chat_assistant_message(&main).is_some());
+        assert!(main_chat_assistant_message(&sub).is_none());
+    }
+
+    /// Replays a turn where a background sub-agent's messages interleave
+    /// with the parent's, through the same helper every chat stream loop
+    /// uses, and checks only the parent's message lands in the main chat.
+    #[tokio::test]
+    async fn persist_main_chat_assistant_skips_subagent_messages() {
+        let (_dir, db_path) = make_test_db().await;
+        let mut pending_thinking = None;
+        let mut latest_usage = None;
+        let mut last_assistant_msg_id: Option<String> = None;
+        let usage = TokenUsage {
+            total_tokens: None,
+            input_tokens: 7,
+            output_tokens: 3,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+            model_context_window: None,
+            iterations: None,
+        };
+
+        let events = [
+            assistant_event(vec![thinking("parent plan")], None),
+            assistant_event(vec![thinking("sub thoughts")], Some("toolu_agent")),
+            assistant_event(vec![text("Parent answer")], None),
+            assistant_event(vec![text("Sub-agent final report")], Some("toolu_agent")),
+        ];
+        for (i, event) in events.iter().enumerate() {
+            if i == 2 {
+                latest_usage = Some(usage.clone());
+            }
+            if i == 3 {
+                // Usage seen just before a sub-agent message must survive it.
+                latest_usage = Some(usage.clone());
+            }
+            if let Some(id) = persist_main_chat_assistant(
+                event,
+                PersistAssistantArgs {
+                    db_path: &db_path,
+                    workspace_id: "ws-1",
+                    chat_session_id: "cs-1",
+                    pending_thinking: &mut pending_thinking,
+                    latest_usage: &mut latest_usage,
+                    created_at: format!("2026-01-01T00:00:0{i}Z"),
+                },
+            ) {
+                last_assistant_msg_id = Some(id);
+            }
+        }
+
+        let db = Database::open(&db_path).unwrap();
+        let rows = db.list_chat_messages_for_session("cs-1").unwrap();
+        assert_eq!(rows.len(), 1, "only the parent's message is persisted");
+        assert_eq!(rows[0].content, "Parent answer");
+        assert_eq!(rows[0].thinking.as_deref(), Some("parent plan"));
+        assert_eq!(rows[0].input_tokens, Some(7));
+        assert_eq!(last_assistant_msg_id.as_deref(), Some(rows[0].id.as_str()));
+        assert!(pending_thinking.is_none());
+        assert!(latest_usage.is_some(), "sub-agent message left usage alone");
     }
 }

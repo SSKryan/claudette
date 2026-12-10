@@ -5,6 +5,16 @@ import type {
   PluginSettingsTab,
 } from "../../types/plugins";
 import type { AppState } from "../useAppStore";
+import type { MetricsRange } from "../../types/metrics";
+import type {
+  DashboardGroupBy,
+  DashboardStatusFilter,
+} from "../../components/dashboard/dashboardModel";
+import type {
+  SidebarGroupBy,
+  SidebarRepoFilter,
+  SidebarSortBy,
+} from "../../utils/sidebarView";
 
 export interface ClaudeAuthFailureState {
   messageId: string | null;
@@ -21,6 +31,29 @@ function readTool(payload: Record<string, unknown> | null | undefined): string |
   return typeof v === "string" && v.length > 0 ? v : null;
 }
 
+/** A document open beside the chat. */
+export interface DocumentPaneState {
+  documentId: string;
+  /** `null` is the current version. */
+  version: number | null;
+  /** A version to compare `version` against, or `null` for none. */
+  compareTo: number | null;
+}
+
+/** Starting width of the document pane beside the chat. */
+export const DEFAULT_DOCUMENT_PANE_WIDTH = 520;
+
+/** The document pane for the selected workspace, or `null`. A pane opened in
+ *  one workspace is never shown in another; switching back shows it again. */
+export function selectVisibleDocumentPane(s: {
+  documentPane: DocumentPaneState | null;
+  documentPaneWorkspaceId: string | null;
+  selectedWorkspaceId: string | null;
+}): DocumentPaneState | null {
+  if (s.documentPane === null || s.selectedWorkspaceId === null) return null;
+  return s.documentPaneWorkspaceId === s.selectedWorkspaceId ? s.documentPane : null;
+}
+
 export interface UiSlice {
   metaKeyHeld: boolean;
   setMetaKeyHeld: (held: boolean) => void;
@@ -31,13 +64,29 @@ export interface UiSlice {
   terminalHeight: number;
   composerHeight: number;
   rightSidebarTabByWorkspace: Record<string, "files" | "changes" | "tasks">;
-  sidebarGroupBy: "status" | "repo";
-  sidebarRepoFilter: string; // repo ID or "all"
+  sidebarGroupBy: SidebarGroupBy;
+  /** Order inside each sidebar group. "manual" is the drag order. */
+  sidebarSortBy: SidebarSortBy;
+  /** "all", or the ids of the projects picked in the view menu. */
+  sidebarRepoFilter: SidebarRepoFilter;
   sidebarShowArchived: boolean;
   sidebarShowTurnCount: boolean;
+  /** Row display: the neutral PR tag on workspace rows. */
+  sidebarShowPrTag: boolean;
+  /** Row display: the branch line under the workspace name. */
+  sidebarShowBranch: boolean;
+  /** Filter-menu toggle: drop sleeping workspaces from the sidebar. */
+  sidebarHideSleeping: boolean;
+  /** Filter-menu toggle: drop workspaces on their repo's base branch. */
+  sidebarHideBaseBranch: boolean;
   manualWorkspaceOrderByRepo: Record<string, "manual">;
   repoCollapsed: Record<string, boolean>;
   statusGroupCollapsed: Record<string, boolean>;
+  /** Factory groups the user has expanded in the sidebar, keyed by factory
+   *  id. Inverse of `repoCollapsed`: a factory is collapsed unless its key is
+   *  present, and the key is deleted (never `false`) when it collapses again.
+   *  UI-only, never persisted, and never set by workspace creation. */
+  factoryExpanded: Record<string, boolean>;
   fuzzyFinderOpen: boolean;
   commandPaletteOpen: boolean;
   commandPaletteInitialMode: "file" | null;
@@ -48,10 +97,15 @@ export interface UiSlice {
   setRightSidebarWidth: (w: number) => void;
   setTerminalHeight: (h: number) => void;
   setComposerHeight: (h: number) => void;
-  setSidebarGroupBy: (g: "status" | "repo") => void;
-  setSidebarRepoFilter: (id: string) => void;
+  setSidebarGroupBy: (g: SidebarGroupBy) => void;
+  setSidebarSortBy: (s: SidebarSortBy) => void;
+  setSidebarRepoFilter: (filter: SidebarRepoFilter) => void;
   setSidebarShowArchived: (show: boolean) => void;
   setSidebarShowTurnCount: (show: boolean) => void;
+  setSidebarShowPrTag: (show: boolean) => void;
+  setSidebarShowBranch: (show: boolean) => void;
+  setSidebarHideSleeping: (hide: boolean) => void;
+  setSidebarHideBaseBranch: (hide: boolean) => void;
   setManualWorkspaceOrderByRepo: (
     modes: Record<string, "manual">,
   ) => void;
@@ -62,6 +116,9 @@ export interface UiSlice {
    *  freshly minted workspace is never hidden inside a collapsed parent. */
   expandRepo: (id: string) => void;
   toggleStatusGroupCollapsed: (id: string) => void;
+  toggleFactoryExpanded: (id: string) => void;
+  /** Expand a factory group; used when the user jumps to a worker inside it. */
+  expandFactory: (id: string) => void;
   toggleFuzzyFinder: () => void;
   toggleCommandPalette: () => void;
   openCommandPaletteFileMode: () => void;
@@ -80,6 +137,48 @@ export interface UiSlice {
   closeSettings: () => void;
   setSettingsSection: (section: string) => void;
   clearSettingsFocus: () => void;
+
+  // Scheduler page ("Loops and Schedules" — main's `agent_scheduled_tasks`).
+  schedulerOpen: boolean;
+  /** Opens the Loops and Schedules view. Passing ANY `prefill` object (even
+   *  empty / session-only) also opens the create-task modal, pre-populated —
+   *  that's how `/schedule` and `/loop` request the dialog. The sidebar clock
+   *  button calls it with no argument to open just the page. */
+  openScheduler: (prefill?: {
+    sessionId?: string;
+    prompt?: string;
+    fireAt?: string;
+    cronExpr?: string;
+    mode?: "wakeup" | "cron";
+  }) => void;
+  closeScheduler: () => void;
+
+  // Documents library. Like the scheduler it replaces the center view, and
+  // opening it closes Settings and the scheduler (and the reverse). Never
+  // persisted.
+  documentsOpen: boolean;
+  openDocuments: () => void;
+  closeDocuments: () => void;
+  /** The document shown beside the chat. `version: null` is the current
+   *  version; `compareTo` is a version to compare it against. */
+  documentPane: DocumentPaneState | null;
+  openDocumentPane: (
+    documentId: string,
+    version?: number | null,
+    compareTo?: number | null,
+  ) => void;
+  closeDocumentPane: () => void;
+  /** The workspace that was selected when `documentPane` was opened. The
+   *  pane shows only in that workspace (see `selectVisibleDocumentPane`). */
+  documentPaneWorkspaceId: string | null;
+  /** Width of the pane beside the chat, in pixels. UI-only, never persisted. */
+  documentPaneWidth: number;
+  setDocumentPaneWidth: (width: number) => void;
+  /** UI-only, never persisted: the repository whose all-factories page is
+   *  showing in place of the Dashboard (a click on a project's factory group
+   *  header). Any navigation to a workspace, project or the Dashboard clears it. */
+  factoryPortfolioRepoId: string | null;
+  openFactoryPortfolio: (repositoryId: string) => void;
   pushSettingsOverlay: () => void;
   popSettingsOverlay: () => void;
   claudeAuthFailure: ClaudeAuthFailureState | null;
@@ -155,12 +254,35 @@ export interface UiSlice {
   // Chat input prefill (e.g. after rollback)
   chatInputPrefill: string | null;
   setChatInputPrefill: (text: string | null) => void;
+  /** Text to add to the composer without replacing a draft (the right
+   *  rail's "Commit…"): appended on a new paragraph when the composer
+   *  already holds text. Consumed and cleared by the composer. */
+  chatInputAppend: string | null;
+  setChatInputAppend: (text: string | null) => void;
   pendingAttachmentsPrefill: AttachmentInput[] | null;
   setPendingAttachmentsPrefill: (atts: AttachmentInput[] | null) => void;
+
+  // Dashboard filters. UI-only: never persisted, reset on reload.
+  /** Window for the stat tiles and analytics. */
+  dashboardRange: MetricsRange;
+  /** Search over workspace name, branch and project. */
+  dashboardQuery: string;
+  dashboardStatusFilter: DashboardStatusFilter;
+  dashboardGroupBy: DashboardGroupBy;
+  /** Collapsed workspace groups, keyed `${groupBy}:${groupKey}`. */
+  dashboardCollapsedGroups: Record<string, true>;
+  setDashboardRange: (range: MetricsRange) => void;
+  setDashboardQuery: (query: string) => void;
+  setDashboardStatusFilter: (filter: DashboardStatusFilter) => void;
+  setDashboardGroupBy: (groupBy: DashboardGroupBy) => void;
+  toggleDashboardGroupCollapsed: (key: string) => void;
+  /** Clear the search and the status filter (the empty-state action). */
+  clearDashboardFilters: () => void;
 }
 
 export const createUiSlice: StateCreator<AppState, [], [], UiSlice> = (
   set,
+  get,
 ) => ({
   metaKeyHeld: false,
   setMetaKeyHeld: (held) => set({ metaKeyHeld: held }),
@@ -171,13 +293,19 @@ export const createUiSlice: StateCreator<AppState, [], [], UiSlice> = (
   terminalHeight: 300,
   composerHeight: 52,
   rightSidebarTabByWorkspace: {},
-  sidebarGroupBy: "repo",
+  sidebarGroupBy: "project",
+  sidebarSortBy: "manual",
   sidebarRepoFilter: "all",
   sidebarShowArchived: false,
   sidebarShowTurnCount: false,
+  sidebarShowPrTag: true,
+  sidebarShowBranch: true,
+  sidebarHideSleeping: false,
+  sidebarHideBaseBranch: false,
   manualWorkspaceOrderByRepo: {},
   repoCollapsed: {},
   statusGroupCollapsed: {},
+  factoryExpanded: {},
   fuzzyFinderOpen: false,
   toggleSidebar: () => set((s) => ({ sidebarVisible: !s.sidebarVisible })),
   toggleRightSidebar: () =>
@@ -191,9 +319,14 @@ export const createUiSlice: StateCreator<AppState, [], [], UiSlice> = (
   setTerminalHeight: (h) => set({ terminalHeight: h }),
   setComposerHeight: (h) => set({ composerHeight: h }),
   setSidebarGroupBy: (g) => set({ sidebarGroupBy: g }),
-  setSidebarRepoFilter: (id) => set({ sidebarRepoFilter: id }),
+  setSidebarSortBy: (sortBy) => set({ sidebarSortBy: sortBy }),
+  setSidebarRepoFilter: (filter) => set({ sidebarRepoFilter: filter }),
   setSidebarShowArchived: (show) => set({ sidebarShowArchived: show }),
   setSidebarShowTurnCount: (show) => set({ sidebarShowTurnCount: show }),
+  setSidebarShowPrTag: (show) => set({ sidebarShowPrTag: show }),
+  setSidebarShowBranch: (show) => set({ sidebarShowBranch: show }),
+  setSidebarHideSleeping: (hide) => set({ sidebarHideSleeping: hide }),
+  setSidebarHideBaseBranch: (hide) => set({ sidebarHideBaseBranch: hide }),
   setManualWorkspaceOrderByRepo: (modes) =>
     set({ manualWorkspaceOrderByRepo: modes }),
   markWorkspaceOrderManual: (repoId) =>
@@ -243,6 +376,21 @@ export const createUiSlice: StateCreator<AppState, [], [], UiSlice> = (
         [id]: !s.statusGroupCollapsed[id],
       },
     })),
+  toggleFactoryExpanded: (id) =>
+    set((s) => {
+      if (s.factoryExpanded[id]) {
+        const next = { ...s.factoryExpanded };
+        delete next[id];
+        return { factoryExpanded: next };
+      }
+      return { factoryExpanded: { ...s.factoryExpanded, [id]: true } };
+    }),
+  expandFactory: (id) =>
+    set((s) =>
+      s.factoryExpanded[id]
+        ? s
+        : { factoryExpanded: { ...s.factoryExpanded, [id]: true } },
+    ),
   toggleFuzzyFinder: () =>
     set((s) => ({ fuzzyFinderOpen: !s.fuzzyFinderOpen })),
   commandPaletteOpen: false,
@@ -279,6 +427,8 @@ export const createUiSlice: StateCreator<AppState, [], [], UiSlice> = (
       const resetMarketplaceIntent = nextSection === "claude-code-plugins";
       return {
         settingsOpen: true,
+        schedulerOpen: false,
+        documentsOpen: false,
         settingsSection: nextSection,
         settingsFocus: focus,
         pluginSettingsIntent: resetMarketplaceIntent
@@ -292,6 +442,45 @@ export const createUiSlice: StateCreator<AppState, [], [], UiSlice> = (
           : state.pluginSettingsTab,
       };
     }),
+
+  // Scheduler page
+  schedulerOpen: false,
+  openScheduler: (prefill) => {
+    // Any prefill object (even session-only, e.g. no-args `/schedule`) is a
+    // request to open the create-task dialog. The sidebar clock button passes
+    // nothing, opening just the page.
+    set({
+      schedulerOpen: true,
+      settingsOpen: false,
+      documentsOpen: false,
+      ...(prefill !== undefined
+        ? { activeModal: "createScheduledTask", modalData: { ...prefill } }
+        : {}),
+    });
+  },
+  closeScheduler: () => set({ schedulerOpen: false }),
+
+  // Documents library
+  documentsOpen: false,
+  openDocuments: () =>
+    set({ documentsOpen: true, settingsOpen: false, schedulerOpen: false }),
+  closeDocuments: () => set({ documentsOpen: false }),
+  documentPane: null,
+  openDocumentPane: (documentId, version = null, compareTo = null) =>
+    set((s) => ({
+      documentPane: { documentId, version, compareTo },
+      documentPaneWorkspaceId: s.selectedWorkspaceId,
+    })),
+  closeDocumentPane: () => set({ documentPane: null, documentPaneWorkspaceId: null }),
+  documentPaneWorkspaceId: null,
+  documentPaneWidth: DEFAULT_DOCUMENT_PANE_WIDTH,
+  setDocumentPaneWidth: (width) => set({ documentPaneWidth: width }),
+  factoryPortfolioRepoId: null,
+  openFactoryPortfolio: (repositoryId) => {
+    // Leaves the open workspace the way the Dashboard does, then marks the page.
+    get().selectWorkspace(null);
+    set({ factoryPortfolioRepoId: repositoryId, selectedRepositoryId: null, schedulerOpen: false });
+  },
   closeSettings: () =>
     set({
       settingsOpen: false,
@@ -425,7 +614,31 @@ export const createUiSlice: StateCreator<AppState, [], [], UiSlice> = (
   // Chat input prefill
   chatInputPrefill: null,
   setChatInputPrefill: (text) => set({ chatInputPrefill: text }),
+  chatInputAppend: null,
+  setChatInputAppend: (text) => set({ chatInputAppend: text }),
   pendingAttachmentsPrefill: null,
   setPendingAttachmentsPrefill: (atts) =>
     set({ pendingAttachmentsPrefill: atts }),
+
+  // Dashboard filters
+  dashboardRange: "30d",
+  dashboardQuery: "",
+  dashboardStatusFilter: "all",
+  dashboardGroupBy: "project",
+  dashboardCollapsedGroups: {},
+  setDashboardRange: (range) => set({ dashboardRange: range }),
+  setDashboardQuery: (query) => set({ dashboardQuery: query }),
+  setDashboardStatusFilter: (filter) => set({ dashboardStatusFilter: filter }),
+  setDashboardGroupBy: (groupBy) => set({ dashboardGroupBy: groupBy }),
+  toggleDashboardGroupCollapsed: (key) =>
+    set((s) => {
+      // Absence means expanded, so the map only ever holds collapsed keys.
+      if (s.dashboardCollapsedGroups[key]) {
+        const next = { ...s.dashboardCollapsedGroups };
+        delete next[key];
+        return { dashboardCollapsedGroups: next };
+      }
+      return { dashboardCollapsedGroups: { ...s.dashboardCollapsedGroups, [key]: true } };
+    }),
+  clearDashboardFilters: () => set({ dashboardQuery: "", dashboardStatusFilter: "all" }),
 });

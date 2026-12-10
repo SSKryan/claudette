@@ -11,7 +11,10 @@ use crate::process::sanitize_claude_subprocess_env;
 use super::AgentSettings;
 use super::args::{build_claude_args, build_stdin_message};
 use super::binary::resolve_claude_path;
-use super::environment::{apply_teammate_command_override, build_agent_command};
+use super::environment::{
+    apply_artifact_opt_in, apply_hook_bridge_env, apply_teammate_command_override,
+    build_agent_command,
+};
 use super::types::{FileAttachment, StreamEvent, parse_stream_line};
 
 /// Events emitted by an agent turn (stream events + process lifecycle).
@@ -23,6 +26,12 @@ use super::types::{FileAttachment, StreamEvent, parse_stream_line};
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize)]
 pub enum AgentEvent {
+    /// A provider observation of a delegated worker.
+    SubagentRun(crate::model::SubagentRunUpdate),
+    /// A child-owned request routed independently of parent turn lifetime.
+    SubagentControl(StreamEvent),
+    /// The provider accepted a reply to this worker prompt.
+    SubagentControlResolved { tool_use_id: String },
     /// A parsed stream event from stdout.
     Stream(StreamEvent),
     /// A raw stderr line from the agent process.
@@ -71,6 +80,7 @@ pub async fn run_turn(
     attachments: &[FileAttachment],
     ws_env: Option<&WorkspaceEnv>,
     resolved_env: Option<&crate::env_provider::ResolvedEnv>,
+    agent_identity: Option<&crate::child_run::AgentIdentity>,
 ) -> Result<TurnHandle, String> {
     let has_attachments = !attachments.is_empty();
     let args = build_claude_args(
@@ -114,19 +124,16 @@ pub async fn run_turn(
         cmd.env("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1");
     }
 
-    if let Some(ref bridge) = settings.hook_bridge {
-        cmd.env(
-            crate::agent_mcp::server::ENV_SOCKET_ADDR,
-            &bridge.socket_addr,
-        );
-        cmd.env(crate::agent_mcp::server::ENV_TOKEN, &bridge.token);
-    }
+    apply_hook_bridge_env(&mut cmd, settings.hook_bridge.as_ref());
+
+    apply_artifact_opt_in(&mut cmd, settings.claude_artifact_opt_in);
 
     apply_teammate_command_override(&mut cmd, settings.team_agent_session_tabs_enabled);
 
     if let Some(env) = ws_env {
         env.apply(&mut cmd);
     }
+    crate::child_run::apply_agent_identity(&mut cmd, agent_identity);
 
     let mut child = cmd.spawn().map_err(|e| {
         crate::missing_cli::map_spawn_err(&e, "claude", || {

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Brain, Eye, EyeOff, ChevronDown } from "lucide-react";
+import { Icon } from "../../ui";
 import { useAppStore } from "../../../stores/useAppStore";
 import { setAppSetting } from "../../../services/tauri";
 import { isEffortSupported } from "../modelCapabilities";
@@ -33,6 +33,7 @@ export function ReasoningPill({ sessionId, disabled }: ReasoningPillProps) {
   const currentModel = useSelectedModelEntry(sessionId);
   const reasoningVariant = reasoningVariantForModel(currentModel);
   const isCodex = reasoningVariant === "codex";
+  const usesModelProvidedReasoning = reasoningVariant !== "claude";
   const showEffort = currentModel?.supportsEffort ?? isEffortSupported(selectedModel);
   const normalizedEffort = normalizeReasoningLevel(
     effortLevel,
@@ -44,10 +45,10 @@ export function ReasoningPill({ sessionId, disabled }: ReasoningPillProps) {
     selectedModel,
     reasoningVariant,
   );
-  const canToggleReasoning = !isCodex;
-  // Codex reasoning is model-provided; its active styling tracks whether
-  // the UI is currently showing the streamed reasoning summaries.
-  const isActive = isCodex ? showThinkingBlocks : thinkingEnabled;
+  const canToggleReasoning = !usesModelProvidedReasoning;
+  // Codex and Antigravity reasoning are model-provided; their active styling
+  // tracks whether the UI is currently showing the streamed reasoning blocks.
+  const isActive = usesModelProvidedReasoning ? showThinkingBlocks : thinkingEnabled;
 
   const openDropdown = useCallback(() => {
     if (!disabled) setDropdownOpen(true);
@@ -119,7 +120,7 @@ export function ReasoningPill({ sessionId, disabled }: ReasoningPillProps) {
           aria-label={reasoningSettingsLabel}
         >
           <span className={styles.shortcutContent}>
-            <Brain size={14} />
+            <Icon name="thinking" size={14} />
             <span className={styles.segmentLabel}>{thinkingLabel}</span>
           </span>
         </button>
@@ -134,7 +135,7 @@ export function ReasoningPill({ sessionId, disabled }: ReasoningPillProps) {
           title={reasoningSettingsLabel}
           aria-expanded={dropdownOpen}
         >
-          {showThinkingBlocks ? <Eye size={13} /> : <EyeOff size={13} />}
+          {showThinkingBlocks ? <Icon name="show" size={14} /> : <Icon name="hide" size={14} />}
         </button>
 
         {showEffort && (
@@ -150,7 +151,7 @@ export function ReasoningPill({ sessionId, disabled }: ReasoningPillProps) {
             >
               <span className={styles.effortLabel}>{effortLabel.toLowerCase()}</span>
               <span className={styles.chevron}>
-                <ChevronDown size={12} />
+                <Icon name="chevron-down" size={14} />
               </span>
             </button>
           </>
@@ -166,7 +167,7 @@ export function ReasoningPill({ sessionId, disabled }: ReasoningPillProps) {
               className={`${styles.menuItem} ${thinkingEnabled ? styles.menuItemActive : ""}`}
               onClick={toggleThinking}
             >
-              <span className={styles.menuIcon}><Brain size={14} /></span>
+              <span className={styles.menuIcon}><Icon name="thinking" size={14} /></span>
               <span className={styles.menuLabel}>{thinkingLabel}</span>
               <span className={styles.menuMeta}>{thinkingEnabled ? "on" : "off"}</span>
             </button>
@@ -177,7 +178,7 @@ export function ReasoningPill({ sessionId, disabled }: ReasoningPillProps) {
             onClick={toggleShowThinking}
           >
             <span className={styles.menuIcon}>
-              {showThinkingBlocks ? <Eye size={14} /> : <EyeOff size={14} />}
+              {showThinkingBlocks ? <Icon name="show" size={14} /> : <Icon name="hide" size={14} />}
             </span>
             <span className={styles.menuLabel}>{showThinkingLabel}</span>
             <span className={styles.menuMeta}>{showThinkingBlocks ? "on" : "off"}</span>
@@ -198,7 +199,7 @@ export function ReasoningPill({ sessionId, disabled }: ReasoningPillProps) {
                     className={styles.effortDot}
                     style={{
                       background: level.id === normalizedEffort
-                        ? "var(--accent-primary)"
+                        ? "var(--text-primary)"
                         : "var(--text-dim)",
                     }}
                   />
