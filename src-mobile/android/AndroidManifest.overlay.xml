@@ -7,12 +7,21 @@
   is regenerated from scratch, so every manifest setting the app needs lives
   here.
 
-  Permissions are not listed here: INTERNET is in the generated manifest and
-  CAMERA comes from tauri-plugin-barcode-scanner's own manifest (the QR
+  Two permissions come from elsewhere: INTERNET is in the generated manifest
+  and CAMERA comes from tauri-plugin-barcode-scanner's own manifest (the QR
   scanner on the pairing screen). `scripts/android.sh verify` checks the
   merged list.
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!--
+      Android 17 (API 37): pairing connects straight to a computer on the
+      same network, which an app that targets 37 may only do once the user
+      allows it. A runtime permission in the Nearby devices group; the app
+      asks just before the first such connection (LocalNetworkPlugin.kt,
+      src/local_network.rs). Earlier Android versions ignore the name.
+    -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+
     <!--
       No backups and no device-to-device transfer. The app's secrets (paired
       servers' session tokens, the relay device key and relay tokens) are

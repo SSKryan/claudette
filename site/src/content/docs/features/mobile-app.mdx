@@ -217,7 +217,10 @@ Pairing with a QR code or a pasted code, the relay, and everything after them wo
 
 Relay connections check the relay's certificate against Android's own trust store, the same one the browser uses.
 
-The app asks for the camera when you tap **Scan QR code**, and for nothing else. It targets Android 16 (API level 36): an app that targets Android 17 needs a new permission, with its own prompt, to reach computers on the local network, and the app does not ask for it yet.
+The app asks for two things, each when it is needed and never at launch on a new install:
+
+- **The camera**, when you tap **Scan QR code**.
+- **Nearby devices**, on Android 17 and later, the first time you pair with or reconnect to a computer on your own network. Android requires this before an app may connect to anything on the local Wi-Fi. If you refuse, pairing with a computer on the same network times out, and the app tells you where to allow it: **Settings → Apps → Claudette → Permissions → Nearby devices**. The relay, a VPN and mobile data don't need it, so the app doesn't ask when you use those.
 
 ### Version and version code
 

@@ -78,17 +78,19 @@ ndk_version="28.2.13676358"
 compile_sdk="37"
 platform_package="platforms;android-37.0"
 build_tools_version="36.0.0"
-# The template targets its compileSdk. An app that targets 37 loses access to
-# the local network (pairing connects straight to a computer on it) until it
-# declares ACCESS_LOCAL_NETWORK and the user grants it at run time, and the
-# app has no such prompt yet. 36 keeps the access the INTERNET permission
-# gives. Raise this together with that prompt.
-target_sdk="36"
+# What the app declares it is built for. 37 is also what the template uses,
+# but it is pinned here because targeting a new Android version changes how
+# the system treats the app: at 37 it may only reach the local network
+# (pairing connects straight to a computer on it) once the user grants
+# ACCESS_LOCAL_NETWORK, which the app asks for (src/local_network.rs). Read
+# the next version's "apps targeting" changes before raising it.
+target_sdk="37"
 
 # The permissions the merged manifest may ask for; `verify` fails on any
 # other, so a dependency cannot add one unnoticed. `<application id>` stands
 # for the app's own ID.
 allowed_permissions="
+android.permission.ACCESS_LOCAL_NETWORK
 android.permission.ACCESS_NETWORK_STATE
 android.permission.CAMERA
 android.permission.INTERNET

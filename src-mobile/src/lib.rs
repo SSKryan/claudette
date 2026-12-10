@@ -20,6 +20,7 @@ pub mod android;
 pub mod commands;
 pub mod direct;
 pub mod link;
+pub mod local_network;
 pub mod relay;
 pub mod relay_commands;
 pub mod state;
@@ -60,6 +61,10 @@ pub fn run() {
         .plugin(tauri_plugin_barcode_scanner::init());
     #[cfg(not(mobile))]
     let builder = tauri::Builder::default().manage(connections).manage(relay);
+    // Android 17's local-network permission is asked for through a small
+    // Kotlin plugin of our own (`local_network`); iOS prompts by itself.
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(android::local_network_plugin());
 
     builder
         .invoke_handler(tauri::generate_handler![

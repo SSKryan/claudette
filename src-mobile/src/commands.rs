@@ -215,7 +215,13 @@ pub async fn pair_with_connection_string(
 ) -> Result<PairResult, String> {
     let parsed = parse_connection_string(&connection_string)?;
 
-    let result = WebSocketTransport::connect(&parsed.host, parsed.port, None).await?;
+    // Android 17: a computer on the local network cannot be reached until
+    // the user allows it. Asked here, as the user pairs; a refusal does not
+    // stop the attempt, it only explains a failure.
+    let access = crate::local_network::ensure(&app, &parsed.host).await;
+    let result = WebSocketTransport::connect(&parsed.host, parsed.port, None)
+        .await
+        .map_err(|e| access.explain(e))?;
     let transport = result.transport;
     let fingerprint = result.cert_fingerprint;
 
@@ -317,6 +323,11 @@ pub async fn connect_saved(
         .await?
     };
     let saved = saved.ok_or_else(|| format!("No saved connection with id {id}"))?;
+    // Android 17's local-network permission, for an app updated from a build
+    // that did not need it: asked when the app first reconnects to a saved
+    // computer on the local network. The supervisor below retries on its
+    // own, so nothing more is done with the answer here.
+    crate::local_network::ensure(&app, &saved.host).await;
     // Without its secrets the connection still goes through the supervisor,
     // so the UI sees `auth_failed` / `credentials_missing` like any other
     // auth failure.
