@@ -1,17 +1,18 @@
 ---
 title: Agent Providers
-description: Run Claudette agents against Ollama, OpenAI, or native Codex instead of the default Claude Code path — architecture and capability differences, with deeper setup pages for each.
+description: Run Claudette agents against Ollama, OpenAI, native Codex, or Google Antigravity instead of the default Claude Code path — architecture and capability differences, with deeper setup pages for each.
 ---
 
 By default Claudette spawns the official `claude` CLI authenticated against Anthropic. In **Settings > Models**, you can also point agents at:
 
 - **[Ollama](/claudette/features/providers/ollama/)** — local LLMs running on your own machine, talking Claude's wire format directly.
-- **[OpenAI](/claudette/features/providers/openai-codex/#openai-api)** — `gpt-*` models via the OpenAI API gateway.
+- **[OpenAI](/claudette/features/providers/openai-codex/#openai-api)** — `gpt-*` models via the OpenAI API gateway, or any vendor's models through an [OpenAI-compatible endpoint](/claudette/features/providers/openai-codex/#openai-compatible-endpoints).
 - **[Codex](/claudette/features/providers/openai-codex/#codex)** — ChatGPT subscription-backed Codex through the native `codex app-server` harness.
+- **[Antigravity](/claudette/features/providers/antigravity/)** — Google Antigravity models (Gemini and partner models) through the native `agy acp` (Agent Client Protocol) harness.
 
-On startup Claudette quietly checks for local providers. If it finds the Codex CLI or an Ollama daemon on `localhost:11434`, that provider is auto-enabled and its model list is refreshed. Turning a local provider off in Settings records an opt-out, so Claudette will not re-enable it on the next launch. OpenAI API stays manual because it requires an API key and a remote account.
+On startup Claudette quietly checks for local providers. If it finds the Codex CLI, the Antigravity CLI (`agy`), or an Ollama daemon on `localhost:11434`, that provider is auto-enabled and its model list is refreshed. Turning a local provider off in Settings records an opt-out, so Claudette will not re-enable it on the next launch. OpenAI API stays manual because it requires an API key and a remote account.
 
-The data model also defines `CustomAnthropic` and `CustomOpenAi` kinds for self-hosted / proxied endpoints, but the Settings panel currently only renders the built-in backends — there is no in-GUI flow to add a custom provider yet.
+Self-hosted and proxied endpoints are covered by the **API endpoints** card: the built-in endpoint accepts any base URL, and you can [add more](/claudette/features/providers/openai-codex/#several-endpoints) as tabs in the same card, each with its own key and models. The data model also defines `CustomAnthropic` and `CustomOpenAi` kinds, which Settings does not expose.
 
 Some Claude-specific features only have clean equivalents on particular backends. Claudette hides or disables unsupported controls instead of sending ignored settings.
 
@@ -20,10 +21,11 @@ Some Claude-specific features only have clean equivalents on particular backends
 1. Open **Settings > Models**.
 2. Keep **Agent providers** on to show Ollama, OpenAI API, and custom providers.
 3. Keep **Codex** on to show Codex and seed Codex models into the picker.
-4. Configure each provider you want to use (URL, secret, models).
-5. Pick a default in **Settings > Models > Default model**, or override per session from the chat header.
+4. Keep **Antigravity** on to show Antigravity and its models in the picker.
+5. Configure each provider you want to use (URL, secret, models).
+6. Pick a default in **Settings > Models > Default model**, or override per session from the chat header.
 
-When both provider gates are off, the built-in `Anthropic` harness remains exposed. Ollama, OpenAI API, custom backends, and native Codex stay hidden behind their respective gates.
+When every provider gate is off, the built-in `Anthropic` harness remains exposed. Ollama, OpenAI API, custom backends, native Codex, and Antigravity stay hidden behind their respective gates. Codex and Antigravity do not depend on **Agent providers**: each has its own switch, which turns on when its CLI is detected at startup.
 
 ## At a glance
 
@@ -33,6 +35,7 @@ When both provider gates are off, the built-in `Anthropic` harness remains expos
 | Ollama | `Ollama` | `http://localhost:11434` | None (or optional bearer token) | [Ollama](/claudette/features/providers/ollama/) |
 | OpenAI API | `OpenAiApi` | `https://api.openai.com` | API key (required) | [OpenAI & Codex](/claudette/features/providers/openai-codex/) |
 | Codex | `CodexNative` | (uses `codex app-server`) | `codex login` (managed by `codex` CLI) | [OpenAI & Codex](/claudette/features/providers/openai-codex/) |
+| Antigravity | `Antigravity` | (uses `agy acp`) | `agy acp --login` (managed by `agy` CLI) | [Antigravity](/claudette/features/providers/antigravity/) |
 
 ## Two execution paths: direct vs gateway
 
@@ -42,22 +45,22 @@ Claudette splits providers into two architectural categories:
 
 **Gateway** (`OpenAiApi`, `CustomOpenAi`, plus the legacy internal CodexSubscription path) — Claudette spawns a tiny in-process HTTP listener that the spawned `claude` process is pointed at instead of `api.anthropic.com`. The gateway does full Anthropic ↔ OpenAI `/v1/responses` translation in both directions, since these backends don't speak Anthropic.
 
-**Native harness** (`CodexNative`) — Claudette speaks to a purpose-built subprocess instead of spawning `claude`. Codex uses `codex app-server --listen stdio://`.
+**Native harnesses** (`CodexNative`, `Antigravity`) — Claudette speaks to a purpose-built subprocess instead of spawning `claude`. Codex uses `codex app-server --listen stdio://`, and Antigravity uses `agy acp` (Agent Client Protocol JSON-RPC 2.0 over stdio).
 
-> **Heads up if you ever configure a custom OpenAI endpoint**: Claudette posts to `/v1/responses`, not `/v1/chat/completions`. Providers that only implement Chat Completions won't work behind the gateway.
+> **Heads up if you configure a custom OpenAI endpoint**: the gateway posts to `/v1/responses`, not `/v1/chat/completions`. An endpoint that exposes Anthropic's `/v1/messages` instead skips the gateway entirely: the OpenAI API card [detects it](/claudette/features/providers/openai-codex/#protocol) and lets Claude Code talk to it directly. Providers that only implement Chat Completions won't work.
 
 ## Capability matrix
 
 The per-turn capabilities differ by provider (`AgentBackendCapabilities` in `src/agent_backend.rs`). The chat-header toggles for unsupported capabilities are hidden / disabled automatically:
 
-| Capability | Anthropic | Ollama | Gateway OpenAI | Codex |
-|---|---|---|---|---|
-| Extended thinking | ✅ | ✅ (when model supports) | ❌ | ✅ (reasoning summaries) |
-| Reasoning / effort levels | ✅ (Claude effort) | ❌ | ❌ | ✅ (Codex intelligence) |
-| Fast mode | ✅ | ❌ | ❌ | ✅ |
-| 1M-context auto-upgrade | ✅ | ❌ | ❌ | ❌ |
-| Tool use | ✅ | ✅ | ✅ | ✅ |
-| Vision | ✅ | ✅ | ✅ | ❌ |
+| Capability | Anthropic | Ollama | Gateway OpenAI | Codex | Antigravity |
+|---|---|---|---|---|---|
+| Extended thinking | ✅ | ✅ (when model supports) | ❌ | ✅ (reasoning summaries) | ✅ (thought chunks) |
+| Reasoning / effort levels | ✅ (Claude effort) | ❌ | ❌ | ✅ (Codex intelligence) | ✅ (Low / Medium / High / Extra High) |
+| Fast mode | ✅ | ❌ | ❌ | ✅ | ❌ |
+| 1M-context auto-upgrade | ✅ | ❌ | ❌ | ❌ | ❌ (1M native window) |
+| Tool use | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Vision | ✅ | ✅ | ✅ | ❌ | ✅ |
 
 Codex exposes fast mode and Codex intelligence through Codex app-server settings. Switching a session to a provider visibly disables or relabels the toggles that don't apply.
 
@@ -85,15 +88,16 @@ Per-session model selection is persisted in `app_settings` as `model:<session_id
 - **[Ollama](/claudette/features/providers/ollama/)** — air-gapped work, privacy-sensitive code, or offline travel. Quality varies wildly by model.
 - **[OpenAI API](/claudette/features/providers/openai-codex/#openai-api)** — if you specifically want `gpt-*` or OpenAI reasoning models, or have prepaid OpenAI credit you'd rather burn than your Claude quota.
 - **[Codex](/claudette/features/providers/openai-codex/#codex)** — if you're already paying for ChatGPT Plus/Pro/Team and want to reuse that quota through the native Codex CLI.
+- **[Antigravity](/claudette/features/providers/antigravity/)** — if you have Google Antigravity (`agy`) installed and want native ACP access to Gemini and partner models with MCP, vision, and live quota tracking.
 
 ## Caveats
 
 - The Anthropic-compatible providers should accept the full Claude Code request shape; not all proxies and self-hosted gateways implement everything (especially the `system` prompt format and tool-use protocol). If a provider silently drops fields, agents may behave oddly.
 - Gateway providers translate tool calls and vision payloads, but lossy edge cases exist around streaming partial messages. Test on a small turn before running long agent sessions on a new provider.
-- The Usage panel ([Settings > Usage](/claudette/features/usage-and-metrics/)) only reads Anthropic subscription telemetry. Token consumption on other providers is whatever the upstream reports, not visible inside Claudette.
+- The [Usage panel](/claudette/features/usage-and-metrics/#usage-panel) reads subscription limits for Claude, Codex, and Antigravity. Other providers show Claudette's local per-turn token totals in the composer meter; their upstream billing is not visible inside Claudette.
 
 ## See also
 
-- [Ollama](/claudette/features/providers/ollama/) and [OpenAI & Codex](/claudette/features/providers/openai-codex/) — per-provider setup pages
+- [Ollama](/claudette/features/providers/ollama/), [OpenAI & Codex](/claudette/features/providers/openai-codex/), and [Antigravity](/claudette/features/providers/antigravity/) — per-provider setup pages
 - [Agent Configuration](/claudette/features/agent-configuration/) — model selection, effort, thinking, and which knobs apply per provider
 - [Authentication](/claudette/features/authentication/) — credential handling for the default Anthropic backend

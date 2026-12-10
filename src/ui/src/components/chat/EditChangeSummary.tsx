@@ -1,5 +1,6 @@
 import { memo, useContext, useEffect, useRef, useState } from "react";
-import { ChevronDown, ChevronUp, FilePenLine, Pencil } from "lucide-react";
+import { useTranslation } from "react-i18next";
+import { Icon } from "../ui";
 import { relativizePath } from "../../hooks/toolSummary";
 import { bootstrapGrammarRegistry } from "../../utils/grammarRegistry";
 import { getCachedHighlight, highlightCode } from "../../utils/highlight";
@@ -7,6 +8,7 @@ import { languageForFile } from "../../utils/languageForFile";
 import { HighlightedPlainText } from "./HighlightedPlainText";
 import type { EditFileStat, EditPreviewLine, EditSummary } from "./editActivitySummary";
 import { ScrollContext } from "./ScrollContext";
+import { MINUS } from "../../utils/format";
 import styles from "./ChatPanel.module.css";
 
 type PreviewState =
@@ -26,6 +28,7 @@ export function InlineEditSummary({
   worktreePath?: string | null;
   onOpenFile?: (filePath: string) => void;
 }) {
+  const { t } = useTranslation("chat");
   const file = summary.files[0];
   if (!file) return null;
   // Single-file is the common case (one Edit / Write call). Multi-file
@@ -43,11 +46,11 @@ export function InlineEditSummary({
   );
   return (
     <span className={styles.inlineEditSummary}>
-      <Pencil size={12} aria-hidden="true" className={styles.inlineEditIcon} />
-      <span className={styles.inlineEditVerb}>Editing</span>
+      <Icon name="edit" size={14} aria-hidden="true" className={styles.inlineEditIcon} />
+      <span className={styles.inlineEditVerb}>{t("edit_summary_editing")}</span>
       {isMulti || !onOpenFile ? (
         <span className={styles.inlineEditPath}>
-          {isMulti ? `${summary.files.length} files` : pathContent}
+          {isMulti ? t("edit_summary_files", { count: summary.files.length }) : pathContent}
         </span>
       ) : (
         <button
@@ -85,6 +88,7 @@ export function TurnEditSummaryCard({
    *  available). */
   onOpenFile?: (filePath: string) => void;
 }) {
+  const { t } = useTranslation("chat");
   const [listExpanded, setListExpanded] = useState(false);
   const [expandedFile, setExpandedFile] = useState<string | null>(null);
   const [previewByFile, setPreviewByFile] = useState<Record<string, PreviewState>>({});
@@ -135,7 +139,7 @@ export function TurnEditSummaryCard({
     };
   // grammarsReady isn't used directly but its presence in the dep array
   // causes the prewarm to re-run once plugin grammars finish loading.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+   
   }, [expandedFile, previewByFile, summary.files, grammarsReady]);
 
   const toggleFile = (file: EditFileStat) => {
@@ -191,10 +195,10 @@ export function TurnEditSummaryCard({
         onClick={() => setListExpanded((v) => !v)}
       >
         <span className={styles.turnEditSummaryTitle}>
-          {summary.files.length} file{summary.files.length !== 1 ? "s" : ""} changed
+          {t("edit_summary_files_changed", { count: summary.files.length })}
         </span>
         <ChangeStats added={summary.added} removed={summary.removed} />
-        {listExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+        {listExpanded ? <Icon name="chevron-up" size={14} /> : <Icon name="chevron-down" size={14} />}
       </button>
       {listExpanded && <div className={styles.turnEditFileList}>
         {summary.files.map((file) => {
@@ -237,28 +241,28 @@ export function TurnEditSummaryCard({
                     <button
                       type="button"
                       className={styles.turnEditFileActionBtn}
-                      title="Open in editor"
-                      aria-label={`Open ${file.filePath} in editor`}
+                      title={t("edit_summary_open_in_editor")}
+                      aria-label={t("edit_summary_open_in_editor_aria", { path: file.filePath })}
                       onClick={(e) => {
                         e.stopPropagation();
                         onOpenFile(file.filePath);
                       }}
                     >
-                      <FilePenLine size={13} />
+                      <Icon name="file-edit" size={14} />
                     </button>
                   )}
                   {canExpand && (
                     <button
                       type="button"
                       className={styles.turnEditFileActionBtn}
-                      aria-label={expanded ? "Collapse preview" : "Expand preview"}
+                      aria-label={expanded ? t("edit_summary_collapse_preview") : t("edit_summary_expand_preview")}
                       aria-expanded={expanded}
                       onClick={(e) => {
                         e.stopPropagation();
                         toggleFile(file);
                       }}
                     >
-                      {expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                      {expanded ? <Icon name="chevron-up" size={14} /> : <Icon name="chevron-down" size={14} />}
                     </button>
                   )}
                 </div>
@@ -283,7 +287,7 @@ function ChangeStats({ added, removed }: { added: number; removed: number }) {
   return (
     <span className={styles.changeStats}>
       <AnimatedStat value={added} prefix="+" className={styles.changeStatsAdded} />
-      <AnimatedStat value={removed} prefix="-" className={styles.changeStatsRemoved} />
+      <AnimatedStat value={removed} prefix={MINUS} className={styles.changeStatsRemoved} />
     </span>
   );
 }
@@ -294,7 +298,7 @@ function AnimatedStat({
   className,
 }: {
   value: number;
-  prefix: "+" | "-";
+  prefix: "+" | typeof MINUS;
   className: string;
 }) {
   return (
@@ -321,14 +325,15 @@ function InlineDiffPreview({
   language: string | null;
   cacheVersion: number;
 }) {
+  const { t } = useTranslation("chat");
   if (status === "loading") {
-    return <div className={styles.turnEditDiffState}>Loading diff…</div>;
+    return <div className={styles.turnEditDiffState}>{t("edit_summary_loading_diff")}</div>;
   }
   if (status === "error") {
-    return <div className={styles.turnEditDiffState}>Diff unavailable</div>;
+    return <div className={styles.turnEditDiffState}>{t("edit_summary_diff_unavailable")}</div>;
   }
   if (lines.length === 0) {
-    return <div className={styles.turnEditDiffState}>No preview lines</div>;
+    return <div className={styles.turnEditDiffState}>{t("edit_summary_no_preview_lines")}</div>;
   }
   return (
     <div className={styles.turnEditDiffPreview}>

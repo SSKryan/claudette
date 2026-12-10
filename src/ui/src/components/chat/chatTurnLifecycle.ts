@@ -1,5 +1,7 @@
 import { useAppStore, type AppState } from "../../stores/useAppStore";
-import type { AttachmentInput, ChatMessage } from "../../types/chat";
+import { makeChatMessage } from "../../utils/chatMessage";
+import type { AttachmentInput } from "../../types/chat";
+import type { TerminalTab } from "../../types/terminal";
 
 interface MarkChatTurnStartingArgs {
   sessionId: string;
@@ -10,7 +12,7 @@ interface MarkChatTurnStartingArgs {
   startedAt?: number;
 }
 
-function addPersistedUserMessageToStore(
+export function addPersistedUserMessageToStore(
   sessionId: string,
   workspaceId: string,
   messageId: string,
@@ -18,22 +20,16 @@ function addPersistedUserMessageToStore(
   attachments?: AttachmentInput[],
 ) {
   const store = useAppStore.getState();
-  const message: ChatMessage = {
-    id: messageId,
-    workspace_id: workspaceId,
-    chat_session_id: sessionId,
-    role: "User",
-    content,
-    cost_usd: null,
-    duration_ms: null,
-    created_at: new Date().toISOString(),
-    thinking: null,
-    input_tokens: null,
-    output_tokens: null,
-    cache_read_tokens: null,
-    cache_creation_tokens: null,
-  };
-  store.addChatMessage(sessionId, message);
+  store.addChatMessage(
+    sessionId,
+    makeChatMessage({
+      id: messageId,
+      workspaceId,
+      sessionId,
+      role: "User",
+      content,
+    }),
+  );
 
   if (!attachments?.length) return;
   const optimisticAttachments = attachments.map((attachment) => ({
@@ -57,6 +53,16 @@ function hasRunningActiveSession(state: AppState, workspaceId: string): boolean 
   );
 }
 
+/** Whether an agent task tab is a background task still in flight. The
+ *  shared Claudette terminal also reports the agent's foreground commands,
+ *  unbound (no `agent_task_id`); those never mean "running in the
+ *  background", and the Agents tab's process list skips them too. */
+export function isRunningBackgroundTask(tab: TerminalTab): boolean {
+  if (!tab.agent_task_id) return false;
+  const status = (tab.task_status ?? "").toLowerCase();
+  return status === "starting" || status === "running";
+}
+
 function hasActiveBackgroundTask(state: AppState, workspaceId: string): boolean {
   const activeSessionIds = new Set(
     (state.sessionsByWorkspace[workspaceId] ?? [])
@@ -66,10 +72,7 @@ function hasActiveBackgroundTask(state: AppState, workspaceId: string): boolean 
   return Object.entries(state.agentBackgroundTasksBySessionId).some(
     ([sessionId, tabs]) =>
       activeSessionIds.has(sessionId) &&
-      tabs.some((tab) => {
-        const status = (tab.task_status ?? "").toLowerCase();
-        return status === "starting" || status === "running";
-      }),
+      tabs.some(isRunningBackgroundTask),
   );
 }
 

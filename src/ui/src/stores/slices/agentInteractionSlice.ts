@@ -1,13 +1,14 @@
 import type { StateCreator } from "zustand";
 import type { AttachmentInput } from "../../types";
 import type { AppState } from "../useAppStore";
-import { clearSessionAttention } from "./_shared";
+import { subagentSessionKey } from "../../types/subagent";
 
 export interface AgentQuestionItem {
   header?: string;
   question: string;
   options: Array<{ label: string; description?: string }>;
   multiSelect?: boolean;
+  optional?: boolean;
 }
 
 export interface AgentQuestion {
@@ -46,6 +47,12 @@ export interface AgentApprovalDetail {
   value: string;
 }
 
+export interface AgentApprovalOption {
+  optionId: string;
+  label: string;
+  kind: string;
+}
+
 export interface AgentApproval {
   sessionId: string;
   toolUseId: string;
@@ -58,6 +65,11 @@ export interface AgentApproval {
   // to `Pi`; Codex's own approvals leave it absent and the card falls
   // back to `Codex` for the existing wording.
   agentLabel?: string;
+  /** Native ACP permission options when the server offers finer-grained choices
+   *  such as `allow_once` vs `allow_always`. */
+  options?: AgentApprovalOption[];
+  /** Security warning surfaced by Antigravity (`agy.security.warning`). */
+  securityWarning?: string;
 }
 
 /**
@@ -94,31 +106,34 @@ function createQueuedMessageId(): string {
   return `queued-${Date.now()}-${queuedMessageFallbackCounter}`;
 }
 
-function syncSessionAttention(
+export function syncSessionAttention(
   state: AppState,
   sessionId: string,
   nextSources: {
     agentQuestions?: Record<string, AgentQuestion>;
     planApprovals?: Record<string, PlanApproval>;
     agentApprovals?: Record<string, AgentApproval>;
+    subagentControls?: AppState["subagentControls"];
   },
+  connectionId?: string | null,
 ) {
   const agentQuestions = nextSources.agentQuestions ?? state.agentQuestions;
   const planApprovals = nextSources.planApprovals ?? state.planApprovals;
   const agentApprovals = nextSources.agentApprovals ?? state.agentApprovals;
   const hasPlan = Boolean(planApprovals[sessionId]);
   const hasAsk = Boolean(agentQuestions[sessionId] || agentApprovals[sessionId]);
-  if (!hasPlan && !hasAsk) {
-    return clearSessionAttention(state.sessionsByWorkspace, sessionId);
-  }
   for (const [wsId, sessions] of Object.entries(state.sessionsByWorkspace)) {
     const idx = sessions.findIndex((session) => session.id === sessionId);
     if (idx >= 0) {
+      const source = state.workspaces.find((ws) => ws.id === wsId)?.remote_connection_id ?? null;
+      if (connectionId !== undefined && connectionId !== source) continue;
+      const controls = nextSources.subagentControls ?? state.subagentControls;
+      const needsAttention = hasPlan || hasAsk || Boolean(controls[subagentSessionKey(source, sessionId)]?.length);
       const updated = [...sessions];
       updated[idx] = {
         ...updated[idx],
-        needs_attention: true,
-        attention_kind: hasPlan ? "Plan" : "Ask",
+        needs_attention: needsAttention,
+        attention_kind: hasPlan ? "Plan" : needsAttention ? "Ask" : null,
       };
       return { ...state.sessionsByWorkspace, [wsId]: updated };
     }

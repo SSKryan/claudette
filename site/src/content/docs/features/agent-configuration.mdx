@@ -14,12 +14,12 @@ Select a model from the dropdown in the chat header. Available models:
 
 | Model | ID | Description |
 |-------|-----|-------------|
-| **Opus 5** | `opus` | Latest Opus; native 1M context window (no extra usage), full effort support incl. XHigh — Anthropic's recommended default for everyday, complex tasks |
+| **Opus 5.5** | `opus` | Latest Opus; native 1M context window (no extra usage), full effort support incl. XHigh, fast mode — Anthropic's recommended default for everyday, complex tasks |
 | **Sonnet 5** | `sonnet` | Fast and capable; native 1M context window (no extra usage), full effort support incl. XHigh |
 | **Haiku 4.5** | `haiku` | Fastest, most affordable |
-| **Fable 5.1** | `claude-fable-5-1` | Latest Fable; Anthropic's most capable widely released model. Native 1M context window (no extra usage), full effort support incl. XHigh |
+| **Fable 5.2** | `claude-fable-5-2` | Latest Fable; Anthropic's most capable widely released model. Native 1M context window (no extra usage), full effort support incl. XHigh, fast mode |
 
-Earlier-generation models (Fable 5, Fable 5 1M, Opus 4.8, Opus 4.8 1M, Opus 4.7, Opus 4.7 1M, Opus 4.6, Opus 4.6 1M, Opus 4.5, Sonnet 4.6, Sonnet 4.6 1M, Sonnet 4.5, Haiku 3.5) remain selectable in the picker as legacy entries.
+Earlier-generation models (Opus 5, Fable 5.1, Fable 5, Fable 5 1M, Opus 4.8, Opus 4.8 1M, Opus 4.7, Opus 4.7 1M, Opus 4.6, Opus 4.6 1M, Opus 4.5, Sonnet 4.6, Sonnet 4.6 1M, Sonnet 4.5, Haiku 3.5) remain selectable in the picker as legacy entries.
 
 The model selection is per-workspace — you can use different models for different tasks.
 
@@ -29,12 +29,12 @@ Set the default model for new sessions in `Settings > Models > Default model`.
 
 You can change the model on an active chat at any time — from the toolbar dropdown or with the `/model` slash command. Whether the conversation continues depends on whether the swap stays inside the same runtime:
 
-- **Same runtime (no context loss)** — Switching between models that resolve to the same harness keeps the full transcript. The very next turn streams from the new model with every prior message available. This covers the common cases: Sonnet 5 ↔ Opus 5 on the Anthropic Claude Code path, two Ollama models on the same Ollama card, and so on. Claudette tears down the persistent agent subprocess and respawns it with the new `--model` flag while reusing the existing session id, so the new turn resumes the prior transcript.
+- **Same runtime (no context loss)** — Switching between models that resolve to the same harness keeps the full transcript. The very next turn streams from the new model with every prior message available. This covers the common cases: Sonnet 5 ↔ Opus 5.5 on the Anthropic Claude Code path, two Ollama models on the same Ollama card, and so on. Claudette tears down the persistent agent subprocess and respawns it with the new `--model` flag while reusing the existing session id, so the new turn resumes the prior transcript.
 - **Different runtime (context migrated as a prelude)** — Switching to a model whose backend uses a different runtime — e.g., Anthropic Claude Code to Codex Native — preserves the conversation by injecting the prior history into the new harness's very first turn. Claudette reads every persisted message on the session, wraps it in a `<conversation-history>` block, and prepends that block to the user's next message before sending it to the new harness. The persisted chat history in the UI is unchanged; the prelude is only visible to the model on the next turn. Tool calls in the history are rendered as text — the new harness reads them for context but does not re-execute them. The first turn after a cross-runtime switch will be slower and use more input tokens than usual because the whole prior conversation is part of its input.
 
 ### When the model's context window is too small
 
-If you switch to a model whose context window can't hold the current conversation, the agent's send fails with a "context length" / "input is too long" error. Claudette detects that error class and inlines a **"Choose a larger-context model →"** link directly into the chat error banner. Clicking it opens the toolbar's model picker so you can pick one of the 1M-context models (Opus 5, Sonnet 5, Fable 5.1 — all natively 1M) or another model the registry shows with a larger window. The conversation is not lost — it stays in the chat panel, and your next send under the new model will resume it via the same in-place or cross-runtime path described above.
+If you switch to a model whose context window can't hold the current conversation, the agent's send fails with a "context length" / "input is too long" error. Claudette detects that error class and inlines a **"Choose a larger-context model →"** link directly into the chat error banner. Clicking it opens the toolbar's model picker so you can pick one of the 1M-context models (Opus 5.5, Sonnet 5, Fable 5.2 — all natively 1M) or another model the registry shows with a larger window. The conversation is not lost — it stays in the chat panel, and your next send under the new model will resume it via the same in-place or cross-runtime path described above.
 
 ## Reasoning Effort
 
@@ -64,7 +64,15 @@ Set defaults in `Settings > Models`:
 - **Default thinking** — enable/disable for new sessions
 - **Show thinking blocks** — show/hide by default
 
+## Advisor Consultations
+
+When Claude Code consults its advisor (a stronger reviewer model it can ask for guidance mid-turn), the chat transcript shows the consultation as its own entry, alongside thinking blocks and tool-call groups rather than inside them. The entry reads **Consulting advisor…** with a running glyph while the advisor works, then **Advisor consulted**. If the consultation fails, it reads **Advisor unavailable** with the error code the API returned (for example `max_uses_exceeded`).
+
+Most advisor models return their advice encrypted, so only the model can read it and the entry shows only that the consultation happened. When an advisor returns plain-text advice, the entry gets an expand chevron that reveals it, like a thinking block. Consultations are saved with the turn, so they still show after a reload.
+
 ## Tool Call Details
+
+Each tool-call row starts with a muted icon for the kind of call: reading a file, searching, editing, writing a new file, running a shell command, fetching from the web, or calling an MCP server. Rows inside an MCP server group skip the icon, since the group header already shows it. In a grouped block, a status glyph at the row's end says how the call went.
 
 When `Settings > Appearance > Extended tool call output` is enabled, tool-call rows in the chat timeline include an expand chevron for inspecting the exact input the agent sent to that tool. Code-like inputs such as SQL queries, JavaScript browser evaluations, shell commands, and JSON payloads render in a syntax-highlighted block; plain inputs such as file paths render as monospace text.
 
@@ -72,9 +80,94 @@ The expanded state sticks to each tool call while the chat panel re-renders, so 
 
 Sub-agent runs from the Agent tool render as their own expandable transcript blocks instead of being mixed into adjacent tool-call groups. Expanding one shows the delegated prompt, captured thinking blocks, nested tool calls, live progress, and the final result returned to the parent agent.
 
+Each sub-agent row is titled with the task description the parent gave it. The second line shows a model chip, the sub-agent type when one was requested (e.g. `Explore`, `Plan`), and what it is doing now, as the tool and its target (`Read · src/agent/session.rs:214`, `Grep · "rounds" src/factory/`). Once it finishes, that line shows the first line of its result. On the right are a small sparkline of tool calls over time, the call count, tokens and elapsed time, and a pixel status glyph (running, done, failed or cancelled).
+
+- **Model chip** — the model the sub-agent runs on. A solid chip means it was chosen, by the Agent call's `model` or by the `model` in the agent definition's frontmatter (project `.claude/agents`, your user agents, or a plugin's agents — including on paired remote workspaces). A dashed chip means it inherited the parent session's model. Hover the chip to see which. Codex workers show the model Codex reports; when a provider reports none, no chip is shown. The model is saved with the turn, so it still shows after a restart.
+- **Silence** — if a running sub-agent goes more than 60 seconds with no event, its row reads **quiet 74s** in the warning colour (the **Agents** pane in the right sidebar shows live recency — "now", "4s ago", then **quiet 74s** — from the start).
+- **Expanded row** — the model and why it was chosen, cumulative total tokens across the sub-agent's turns, the model's context window (shown only when known), the prompt, and the latest tool calls with how long ago each ran.
+- **Stopping background agents** — each running background sub-agent row offers a **Stop** button (also available per item in the **Agents** pane), and parallel groups offer **Stop all** in the group header. Both work on local and paired remote workspaces.
+- **Parallel agents** — when the agent launches several sub-agents back to back, they roll up under a single **N agents** header with up to 8 per-agent status glyphs (plus a `+N` overflow badge for larger fan-outs), live per-state counts (`2 running · 1 done`), the combined token total and elapsed time. Each sub-agent inside stays individually collapsible.
+- **Long transcripts** — only the latest 8 nested tool calls are shown at first; **Show all N calls** reveals the rest. Long results are clamped behind **Show full result**. An active chat search matches titles, model names, sub-agent types, prompts, nested calls, and results, revealing matches so nothing is hidden.
+
+Claudette does not show a per-sub-agent cost: the CLI reports only a sub-agent's total tokens, not the input and output split a cost needs.
+- **Background sub-agents** — a sub-agent started with `run_in_background` keeps updating after the turn that launched it ends: its nested calls, final result, and status land on the completed turn and are saved, so they survive a reload. If the session's CLI process exits while a sub-agent is still marked running, it is marked **stopped**.
+
+## Data blocks in chat
+
+When an answer is mostly numbers, an agent can show them as data instead of prose: a row of metrics, a chart, a table or a status list. The agent writes a fenced code block tagged `metrics`, `chart`, `table` or `status` holding JSON, and the transcript draws it. The agent still answers in prose and puts a sentence before each block saying what it shows. Claudette tells every agent about these blocks, with their shapes, in the system prompt, so it works with any provider.
+
+**Metrics**: one to four headline numbers, each with an optional change, a tone (`better`, `worse` or `neutral`) and a sparkline series.
+
+````md
+```metrics
+[
+  { "label": "p95 latency", "value": "182 ms", "delta": "−24 ms", "tone": "better", "series": [240, 221, 205, 182] },
+  { "label": "Error rate", "value": "0.4%", "delta": "+0.1%", "tone": "worse" }
+]
+```
+````
+
+**Chart**: a `bar` or `line` chart with up to three series. The title states the finding, and `highlight` can mark one point.
+
+````md
+```chart
+{
+  "type": "bar",
+  "title": "Build time halved after caching",
+  "x": ["Mon", "Tue", "Wed", "Thu"],
+  "series": [{ "name": "Build", "values": [312, 298, 160, 151], "unit": "s" }],
+  "highlight": { "x": "Wed", "label": "Cache on" }
+}
+```
+````
+
+**Table**: columns with optional units, monospace cells and a tone for signed change columns (`higher-is-better` or `lower-is-better`), plus an optional `sort` and `limit`.
+
+````md
+```table
+{
+  "caption": "Slowest endpoints",
+  "columns": [
+    { "key": "route", "label": "Route", "mono": true },
+    { "key": "p95", "label": "p95", "unit": "ms" },
+    { "key": "delta", "label": "Change", "unit": "ms", "tone": "lower-is-better" }
+  ],
+  "rows": [
+    { "route": "/search", "p95": 412, "delta": 48 },
+    { "route": "/export", "p95": 388, "delta": -22 }
+  ],
+  "sort": { "key": "p95", "dir": "desc" }
+}
+```
+````
+
+For larger tables (more than about 30 rows), the agent can point at a CSV or JSON file in the workspace instead of inlining the rows: `"source": "reports/latency.csv"`. Paths are relative to the workspace. Absolute paths, paths that leave the workspace and URLs are refused.
+
+**Status**: a list of named items, each `done`, `failed`, `running` or `queued`, with optional detail text.
+
+````md
+```status
+{
+  "items": [
+    { "name": "Unit tests", "state": "done", "meta": "412 passed" },
+    { "name": "Lint", "state": "failed", "meta": "3 errors" },
+    { "name": "Deploy preview", "state": "queued" }
+  ]
+}
+```
+````
+
+While an answer is still streaming, an unfinished block shows a placeholder. If a finished block's JSON can't be read, Claudette shows a card naming the field that's wrong, with the agent's JSON below it, so nothing the agent wrote is lost.
+
+To turn data blocks off, switch off `Settings > Appearance > Draw data blocks`. The transcript then shows these blocks as raw JSON, and new agent sessions are no longer told about them. A session that is already running keeps its system prompt until it restarts.
+
+For a whole page the user will want to reopen, search and ask the agent to revise, agents publish a document instead. See [Documents](/claudette/features/documents/).
+
 ## Fast Mode
 
 Fast mode prioritizes speed over depth. When enabled, the agent uses quicker, more concise responses.
+
+The toggle only appears on models that support it: Fable 5.2, Opus 5.5, and the legacy Opus 5 / Opus 4.8 entries. Selecting any other model hides it.
 
 Toggle fast mode in the chat header toolbar. Set the default in `Settings > Models > Default fast mode`.
 
@@ -92,9 +185,17 @@ Plan mode follows the active runtime: Claude-compatible sessions use Claude Code
 
 Toggle the Chrome chip in the chat header to enable the agent's browser tool for web tasks. Useful when the agent needs to navigate live pages, screenshot DOM state, or scrape something that doesn't have a clean API. Set the default in `Settings > Models > Default chrome mode`.
 
+## Claude Artifacts
+
+Claude Code agents can publish HTML artifacts to claude.ai, the same as in an interactive `claude` session. Claude Code turns its artifact tools off by default when it runs headless, which is how Claudette runs agents, so Claudette sets `CLAUDE_CODE_ARTIFACT=1` when it starts an agent.
+
+**Settings > Agents > Documents** can change this. With **Turn Claude artifacts off** selected, Claudette no longer sets `CLAUDE_CODE_ARTIFACT=1`, so Claude Code keeps its artifact tools off (your own `CLAUDE_CODE_ARTIFACT` value still wins). The choice applies only while document publishing is on. See [Documents](/claudette/features/documents/#claude-artifacts).
+
+A value you set yourself takes precedence. To keep the artifact tools off, set `CLAUDE_CODE_ARTIFACT=0` in your shell environment or in a workspace environment provider. Claude Code offers artifacts only when you're signed in to a claude.ai account; agents on third-party providers or custom backends don't get them.
+
 ## Mid-turn Steering
 
-While an agent turn is running, you can queue follow-up messages. Type into the chat input and hit **Enter** — each message is added to the queue popover above the composer and delivered one at a time as later user turns. Use the queue row's edit action to revise a queued message before it is delivered; press **Enter** or the save button to save the edit.
+While an agent turn is running, you can queue follow-up messages. Type into the chat input and hit **Enter** or click **Queue** (the send button becomes **Stop** and **Queue** while the agent runs) — each message is added to the queue popover above the composer and delivered one at a time as later user turns. Use the queue row's edit action to revise a queued message before it is delivered; press **Enter** or the save button to save the edit.
 
 Use the **Steer** action in the queue popover to send any queued item into the currently running turn instead of waiting for the queue to drain. Pressing **Cmd/Ctrl + Enter** steers the freshly typed composer text when the composer has text or attachments; when the composer is empty, the shortcut steers the top queued item. This is the lowest-friction way to course-correct without stopping the agent.
 
@@ -162,6 +263,8 @@ Type `@` in the chat input to reference specific files in your workspace. A file
 This is useful for directing the agent's attention to specific files:
 
 > "Review the error handling in @src/api/handler.ts and suggest improvements"
+
+When documents are on, the picker also lists documents whose title matches, after the files. Choosing one adds a pill that points the agent at that document. See [Documents](/claudette/features/documents/#ask-about-this-and--mentions).
 
 ## Default Settings
 

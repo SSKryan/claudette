@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { CircleDollarSign, Sparkles, BookOpen } from "lucide-react";
+import { useTranslation } from "react-i18next";
+import { Icon } from "../../ui";
 import { useAppStore } from "../../../stores/useAppStore";
 import { getAppSetting } from "../../../services/tauri";
 import { tooltipAttributes } from "../../../hotkeys/display";
@@ -14,7 +15,9 @@ import {
 } from "../reasoningControls";
 import { applySelectedModel } from "../applySelectedModel";
 import { applyPlanModeMountDefault, setPlanModeAndPersist } from "../planModePersistence";
+import { ReviewLevelPill } from "../../factory/recipe/ReviewLevelPill";
 import { ToolbarPill } from "./ToolbarPill";
+import { resolveNewChatDefaultModel } from "../newChatMenuModel";
 import { ReasoningPill } from "./ReasoningPill";
 import { OverflowMenu } from "./OverflowMenu";
 import { ClaudeFlagsTooltip } from "./ClaudeFlagsTooltip";
@@ -43,6 +46,7 @@ export function ComposerToolbar({
   isRunning,
   isRemote,
 }: ComposerToolbarProps) {
+  const { t } = useTranslation("chat");
   // Session-mutating pills (model, plan, reasoning) keep their pre-split
   // behavior: locked whenever a turn is running.
   // Env preparation only blocks actions that need the resolved environment;
@@ -109,8 +113,10 @@ export function ComposerToolbar({
         getAppSetting("default_chrome"),
       ]);
       if (cancelled) return;
-      const loadedModel = model ?? defModel ?? "opus";
-      const loadedProvider = provider ?? defProvider ?? "anthropic";
+      // Shared with the "+" menu's default row so its label matches.
+      const newChatDefault = resolveNewChatDefaultModel(defModel, defProvider);
+      const loadedModel = model ?? newChatDefault.model;
+      const loadedProvider = provider ?? newChatDefault.provider;
       const loadedEntry = findModelInRegistry(registryRef.current, loadedModel, loadedProvider);
       const supportsFast = loadedEntry?.supportsFastMode ?? isFastSupported(loadedModel);
       const supportsEffort = loadedEntry?.supportsEffort ?? isEffortSupported(loadedModel);
@@ -181,14 +187,15 @@ export function ComposerToolbar({
     <div className={styles.toolbar}>
       <div className={styles.modelPillWrap}>
         <ToolbarPill
-          icon={<Sparkles size={14} className={styles.accentIcon} />}
+          icon={<Icon name="generate" size={14} />}
           label={modelLabel}
           chevron
           onClick={() => setModelSelectorOpen(!modelSelectorOpen)}
+          ariaExpanded={modelSelectorOpen}
           disabled={mutationDisabled}
-          title={isExtraUsage ? "Change model (extra usage: 1M context billed at API rates)" : "Change model"}
+          title={isExtraUsage ? t("change_model_extra_usage") : t("change_model")}
         >
-          {isExtraUsage && <CircleDollarSign size={14} className={styles.extraUsage} />}
+          {isExtraUsage && <Icon name="cost" size={14} className={styles.extraUsage} />}
         </ToolbarPill>
         {modelSelectorOpen && (
           <ModelSelector
@@ -201,13 +208,13 @@ export function ComposerToolbar({
       </div>
 
       <ToolbarPill
-        icon={<BookOpen size={14} />}
-        label="Plan"
+        icon={<Icon name="docs" size={14} />}
+        label={t("plan_chip")}
         active={planMode}
         onClick={togglePlan}
         disabled={mutationDisabled}
         {...tooltipAttributes(
-          `${planMode ? "Disable" : "Enable"} plan mode`,
+          planMode ? t("plan_mode_disable") : t("plan_mode_enable"),
           "global.toggle-plan-mode",
           keybindings,
           isMac,
@@ -216,6 +223,8 @@ export function ComposerToolbar({
       />
 
       <ReasoningPill sessionId={sessionId} disabled={mutationDisabled} />
+
+      <ReviewLevelPill sessionId={sessionId} />
 
       <ClaudeFlagsTooltip resolved={resolvedFlags} />
 

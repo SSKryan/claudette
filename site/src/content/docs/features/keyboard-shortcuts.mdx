@@ -13,7 +13,7 @@ Claudette supports keyboard shortcuts for fast navigation and common actions. Ho
 |----------|--------|
 | `⌘/Ctrl + B` | Toggle sidebar |
 | `⌘/Ctrl + D` | Toggle diff panel (right sidebar). Terminal panes use terminal-only `D` bindings instead; see [Terminal Panes](#terminal-panes). |
-| `` ⌘/Ctrl + ` `` | Toggle terminal panel |
+| `` ⌘/Ctrl + ` `` | Switch the main pane between the chat and the workspace's terminal tabs (opens a terminal if there is none) |
 | `⌘/Ctrl + ,` | Open/close settings |
 | `⌘⇧W` (macOS) | Close the window (hides to tray on macOS). `⌘W` is reserved for the terminal — see [Terminal Panes](#terminal-panes). |
 
@@ -27,7 +27,7 @@ The unified tab strip holds chat sessions, diff tabs, file tabs, and any other w
 | `⌘/Ctrl + W` | Close the active tab |
 | `⌘/Ctrl + Shift + [` | Previous tab in the unified tab strip |
 | `⌘/Ctrl + Shift + ]` | Next tab in the unified tab strip |
-| `⌘/Ctrl + 1` – `⌘/Ctrl + 9` | Jump to project by index |
+| `⌘/Ctrl + 1` – `⌘/Ctrl + 9` | Jump to project by index (sidebar grouped by project), or to the Nth visible workspace under any other grouping |
 | `⌘/Ctrl + Shift + N` | New workspace in the current project |
 
 `⌘/Ctrl + Shift + N` resolves which project to target in this order: the project-scoped view's pinned repo → the active workspace's repo → the first local repo. The new workspace is auto-named, the parent repo group is force-expanded in the sidebar, and the workspace is selected so you land in its chat view.
@@ -104,7 +104,7 @@ terminal is focused; Linux/Windows keep bare `Ctrl+D` for shell EOF and use
 | `⌘W` (macOS) / `Ctrl+Shift+W` (Linux) | Close the focused pane (or the tab when it's the last pane) |
 | `⌘⌥←/→/↑/↓` (macOS) / `Ctrl+Alt+arrow` (Linux) | Move focus to the neighboring pane |
 | `⌘T` (macOS) / `Ctrl+Shift+T` (Linux) | New terminal tab |
-| `⌘⇧[` / `⌘⇧]` | Previous / next terminal tab |
+| `⌘⇧[` / `⌘⇧]` | Previous / next tab in the workspace tab strip (chats, terminals, diffs and files) |
 | `⌘/Ctrl + F` | Search the active pane's scrollback — opens an in-panel bar with match counter and next/prev controls |
 | `⌘/Ctrl + =` / `⌘/Ctrl + -` | Global UI zoom; terminal intercepts the keys so they do not reach the shell |
 | `⌘/Ctrl + Shift + =` / `⌘/Ctrl + Shift + -` | Terminal font size only |

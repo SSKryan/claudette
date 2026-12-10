@@ -12,7 +12,12 @@
 //! (until we wire it up), and the CLI inherits the GUI's behavior because it
 //! invokes the GUI's own hook implementation over IPC.
 
+pub mod changes;
+pub mod inbox;
+pub mod photos;
+pub mod usage;
 pub mod workspace;
+pub mod workspace_sleep;
 
 use std::fmt;
 
@@ -34,6 +39,8 @@ pub enum OpsError {
     Repo(String),
     /// Catch-all for unexpected errors that don't fit the categories above.
     Other(String),
+    /// A factory rule refused the operation; keeps its stable `code()`.
+    Factory(crate::factory::FactoryError),
 }
 
 impl fmt::Display for OpsError {
@@ -45,6 +52,7 @@ impl fmt::Display for OpsError {
             Self::Db(err) => write!(f, "{err}"),
             Self::Repo(msg) => write!(f, "{msg}"),
             Self::Other(msg) => write!(f, "{msg}"),
+            Self::Factory(err) => write!(f, "{err}"),
         }
     }
 }
@@ -73,6 +81,9 @@ pub enum WorkspaceChangeKind {
     Restored,
     Deleted,
     Renamed,
+    /// The workspace was put to sleep or woken. The row's `sleeping` field
+    /// carries the new state.
+    SleepChanged,
 }
 
 /// Notification events that ops fire through [`OpsHooks::notification`].

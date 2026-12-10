@@ -1,5 +1,5 @@
 import type { StateCreator } from "zustand";
-import { notifyWorkspaceSelected } from "../../services/tauri";
+import { notifyWorkspaceSelected, wakeWorkspace } from "../../services/tauri";
 import type { Workspace } from "../../types";
 import { prewarmWorkspaceFiles } from "../../utils/workspaceFileCache";
 import type { AppState } from "../useAppStore";
@@ -91,6 +91,15 @@ export function findPendingPlaceholderForCreatedWorkspace(args: {
 
 function notifyBackendSelection(workspaceId: string | null) {
   notifyWorkspaceSelected(workspaceId).catch(() => {});
+}
+
+/** Opening a workspace wakes it. Fire-and-forget like the selection
+ *  notify: the store flips `sleeping` optimistically, and a failed wake only
+ *  leaves the backend loops skipping a workspace the user is looking at. */
+function wakeBackendWorkspace(workspaceId: string) {
+  wakeWorkspace(workspaceId).catch((err) => {
+    console.warn(`[sleep] failed to wake workspace ${workspaceId}:`, err);
+  });
 }
 
 function prewarmWorkspaceSelection(
@@ -523,7 +532,11 @@ export const createWorkspacesSlice: StateCreator<
       }
       const merged = [...s.workspaces];
       const existing = merged[idx];
-      const statusChanged = existing.status !== ws.status;
+      // Falling asleep stops the agent backend-side too, so the incoming
+      // synthetic Idle wins for that transition as well.
+      const statusChanged =
+        existing.status !== ws.status ||
+        (ws.sleeping === true && existing.sleeping !== true);
       merged[idx] = statusChanged
         ? { ...existing, ...ws }
         : { ...existing, ...ws, agent_status: existing.agent_status };
@@ -548,6 +561,10 @@ export const createWorkspacesSlice: StateCreator<
       delete newTerminalTabs[id];
       const newActiveTerminalTabId = { ...s.activeTerminalTabId };
       delete newActiveTerminalTabId[id];
+      const newTerminalView = { ...s.terminalViewByWorkspace };
+      delete newTerminalView[id];
+      const newRevealedTerminalTabs = { ...s.revealedTerminalTabIds };
+      delete newRevealedTerminalTabs[id];
       const newWorkspaceTerminalCommands = { ...s.workspaceTerminalCommands };
       delete newWorkspaceTerminalCommands[id];
       const newPendingTerminalCommands = s.pendingTerminalCommands.filter(
@@ -564,8 +581,10 @@ export const createWorkspacesSlice: StateCreator<
       const newDiffSelection = { ...s.diffSelectionByWorkspace };
       delete newDiffSelection[id];
       const newChatDrafts = { ...s.chatDrafts };
+      const newDocRefs = { ...s.composerDocRefs };
       for (const session of s.sessionsByWorkspace[id] ?? []) {
         delete newChatDrafts[session.id];
+        delete newDocRefs[session.id];
       }
       // Drop the unified workspace-tab order so a workspace id reused
       // later (e.g. restore-from-archive collision) starts from default
@@ -593,6 +612,8 @@ export const createWorkspacesSlice: StateCreator<
         unreadCompletions: newUnreadCompletions,
         terminalTabs: newTerminalTabs,
         activeTerminalTabId: newActiveTerminalTabId,
+        terminalViewByWorkspace: newTerminalView,
+        revealedTerminalTabIds: newRevealedTerminalTabs,
         workspaceTerminalCommands: newWorkspaceTerminalCommands,
         pendingTerminalCommands: newPendingTerminalCommands,
         terminalPaneTrees: newPaneTrees,
@@ -600,6 +621,7 @@ export const createWorkspacesSlice: StateCreator<
         diffTabsByWorkspace: newDiffTabs,
         diffSelectionByWorkspace: newDiffSelection,
         chatDrafts: newChatDrafts,
+        composerDocRefs: newDocRefs,
         tabOrderByWorkspace: newTabOrder,
         workspaceEnvironment: newWorkspaceEnvironment,
         scmSummary: newScmSummary,
@@ -609,7 +631,13 @@ export const createWorkspacesSlice: StateCreator<
     }),
   selectWorkspace: (id) =>
     set((s) => {
-      if (id === s.selectedWorkspaceId) return s;
+      if (
+        id === s.selectedWorkspaceId &&
+        !s.schedulerOpen &&
+        !s.documentsOpen &&
+        !s.factoryPortfolioRepoId
+      )
+        return s;
       notifyBackendSelection(id);
       prewarmWorkspaceSelection(
         id,
@@ -649,6 +677,11 @@ export const createWorkspacesSlice: StateCreator<
 
       const updates: Partial<AppState> = {
         selectedWorkspaceId: id,
+        // Navigating to a workspace leaves the Loops-and-Schedules view, the
+        // same way it leaves the Dashboard.
+        schedulerOpen: false,
+        documentsOpen: false,
+        factoryPortfolioRepoId: null,
         // Selecting a workspace always wins over a project-scoped view.
         // We only clear when a workspace is being selected so explicit
         // `selectWorkspace(null)` (Back-to-Dashboard) preserves any
@@ -674,6 +707,12 @@ export const createWorkspacesSlice: StateCreator<
       };
       if (id) {
         const incoming = s.workspaces.find((w) => w.id === id);
+        if (incoming?.sleeping && !incoming.remote_connection_id) {
+          wakeBackendWorkspace(id);
+          updates.workspaces = s.workspaces.map((w) =>
+            w.id === id ? { ...w, sleeping: false } : w,
+          );
+        }
         if (incoming) {
           updates.workspaceEnvironment = {
             ...s.workspaceEnvironment,
@@ -692,7 +731,13 @@ export const createWorkspacesSlice: StateCreator<
     }),
   selectRepository: (id) =>
     set((s) => {
-      if (id === s.selectedRepositoryId && (id === null || !s.selectedWorkspaceId)) {
+      if (
+        id === s.selectedRepositoryId &&
+        (id === null || !s.selectedWorkspaceId) &&
+        !s.schedulerOpen &&
+        !s.documentsOpen &&
+        !s.factoryPortfolioRepoId
+      ) {
         // No-op when we're already in this exact state — avoids a needless
         // store mutation that would re-render every subscriber.
         return s;
@@ -702,6 +747,9 @@ export const createWorkspacesSlice: StateCreator<
       if (id && s.selectedWorkspaceId) notifyBackendSelection(null);
       return {
         selectedRepositoryId: id,
+        schedulerOpen: false,
+        documentsOpen: false,
+        factoryPortfolioRepoId: null,
         // Picking a project clears any open workspace so the project-scoped
         // view actually surfaces. Clearing the selection (id === null) leaves
         // the workspace alone — that's just "exit project view" semantics.
@@ -710,11 +758,23 @@ export const createWorkspacesSlice: StateCreator<
     }),
   goToDashboard: () =>
     set((s) => {
-      if (s.selectedWorkspaceId === null && s.selectedRepositoryId === null) {
+      if (
+        s.selectedWorkspaceId === null &&
+        s.selectedRepositoryId === null &&
+        !s.schedulerOpen &&
+        !s.documentsOpen &&
+        !s.factoryPortfolioRepoId
+      ) {
         return s;
       }
       if (s.selectedWorkspaceId) notifyBackendSelection(null);
-      return { selectedWorkspaceId: null, selectedRepositoryId: null };
+      return {
+        selectedWorkspaceId: null,
+        selectedRepositoryId: null,
+        schedulerOpen: false,
+        documentsOpen: false,
+        factoryPortfolioRepoId: null,
+      };
     }),
   setWorkspaceEnvironment: (id, status, error) =>
     set((s) => {

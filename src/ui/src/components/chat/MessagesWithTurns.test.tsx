@@ -253,12 +253,12 @@ describe("MessagesWithTurns edit summaries", () => {
       />,
     );
 
-    expect(container.textContent).toContain("auth_panel_title");
+    expect(container.textContent).toContain("Claude Code sign-in");
     expect(container.textContent).toContain(
       "Invalid authentication credentials (401)",
     );
     const button = Array.from(container.querySelectorAll("button")).find(
-      (item) => item.textContent?.includes("auth_sign_in"),
+      (item) => item.textContent?.includes("Sign in"),
     );
     await act(async () => {
       button?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
@@ -658,7 +658,7 @@ describe("MessagesWithTurns edit summaries", () => {
       />,
     );
 
-    expect(container.textContent).toContain("auth_panel_title");
+    expect(container.textContent).toContain("Claude Code sign-in");
     expect(container.textContent).toContain("Not logged in");
     expect(container.textContent).not.toContain("Please run /login");
   });
@@ -691,11 +691,11 @@ describe("MessagesWithTurns edit summaries", () => {
     );
 
     const authButtons = Array.from(container.querySelectorAll("button")).filter(
-      (button) => button.textContent?.includes("auth_sign_in"),
+      (button) => button.textContent?.includes("Sign in"),
     );
     expect(authButtons).toHaveLength(1);
     expect(
-      container.textContent?.match(/auth_panel_title/g) ?? [],
+      container.textContent?.match(/Claude Code sign-in/g) ?? [],
     ).toHaveLength(1);
     expect(container.textContent).toContain(
       "Invalid authentication credentials (401)",
@@ -726,12 +726,19 @@ describe("MessagesWithTurns edit summaries", () => {
       />,
     );
 
-    expect(container.textContent).toContain("auth_resolved_label");
-    expect(container.textContent).toContain("auth_resolved_message");
+    expect(container.textContent).toContain("Resolved");
+    expect(container.textContent).toContain("Claude Code sign-in was restored for this chat.");
     expect(container.textContent).not.toContain(
       "Invalid authentication credentials (401)",
     );
-    expect(container.textContent).not.toContain("auth_panel_title");
+    expect(container.textContent).not.toContain("Sign in");
+    // The auth panel's title ("Claude Code sign-in") also opens the resolved
+    // message, so match it as a whole element rather than a substring.
+    expect(
+      Array.from(container.querySelectorAll("div")).some(
+        (el) => el.textContent?.trim() === "Claude Code sign-in",
+      ),
+    ).toBe(false);
   });
 
   it("still shows files parsed from this turn's own edit activity", async () => {
@@ -974,5 +981,36 @@ describe("MessagesWithTurns workflow groups", () => {
     ).toBe(true);
     expect(container.textContent).not.toContain("review:bugs");
     expect(container.querySelector('[role="progressbar"]')).not.toBeNull();
+  });
+});
+
+describe("MessagesWithTurns streaming tail order", () => {
+  it("keeps the live tool group above the streaming text, where the finished turn puts it", async () => {
+    // A turn ran a tool, then started streaming its reply. Once the turn
+    // completes, its tool group renders above the assistant message; the
+    // live layout must match or the group jumps from below the text to
+    // above it the moment streaming ends.
+    useAppStore.setState({
+      toolActivities: { [SESSION_ID]: [activity("Bash")] },
+    });
+    const container = await render(
+      <MessagesWithTurns
+        messages={[message("user-1", "User", "Run the query")]}
+        workspaceId={WORKSPACE_ID}
+        sessionId={SESSION_ID}
+        isRunning
+        searchQuery=""
+        toolDisplayMode="grouped"
+        streamingMessageNode={<div data-testid="streaming-text">The query returned</div>}
+      />,
+    );
+
+    const toolGroup = container.querySelector("[data-tool-group]");
+    const streaming = container.querySelector("[data-testid='streaming-text']");
+    expect(toolGroup).not.toBeNull();
+    expect(streaming).not.toBeNull();
+    expect(
+      toolGroup!.compareDocumentPosition(streaming!) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
   });
 });

@@ -12,7 +12,7 @@ use super::types::FileAttachment;
 ///     (multi-line system prompts, JSON schemas, agent definitions).
 pub(crate) const REDACTED_VALUE_FLAGS: &[&str] = &[
     "--mcp-config",           // inline JSON, may carry tokens
-    "--settings",             // inline JSON, hook bridge socket+token
+    "--settings",             // inline JSON, hook command (bridge creds come from env)
     "--append-system-prompt", // potentially huge user prompt
     "--system-prompt",        // twin of --append-system-prompt
     "--agents",               // inline JSON, agent definitions
@@ -147,7 +147,9 @@ pub fn build_claude_args(
     // added in `build_persistent_args` instead, where the Tauri bridge owns
     // the stdin and handles control_request → control_response.
 
-    let bypass_permissions = crate::permissions::is_bypass_tools(allowed_tools);
+    let review_session = is_review_session(settings, allowed_tools);
+    // A review session never runs in bypass mode, whatever its tool list.
+    let bypass_permissions = !review_session && crate::permissions::is_bypass_tools(allowed_tools);
 
     // The Claude CLI accepts --model during --resume startup and applies it
     // before loading the transcript. Keep passing the UI-selected model so
@@ -169,19 +171,19 @@ pub fn build_claude_args(
         args.push("--mcp-config".to_string());
         args.push(mcp_json.clone());
     }
+    if let Some(disallow) = native_scheduling_disallow(settings.mcp_config.as_deref()) {
+        // `=` form: the flag is variadic, so a separate value token would
+        // also swallow any positional that follows it (the prompt).
+        args.push(format!("--disallowedTools={disallow}"));
+    }
 
     // Permission mode must be set on every turn — each `claude` invocation is
     // an independent process that doesn't inherit the previous turn's flags.
-    if settings.plan_mode {
-        args.push("--permission-mode".to_string());
-        args.push("plan".to_string());
-    } else if bypass_permissions {
-        args.push("--permission-mode".to_string());
-        args.push("bypassPermissions".to_string());
-    }
+    args.push("--permission-mode".to_string());
+    args.push(permission_mode(settings.plan_mode, bypass_permissions).to_string());
 
     // Per-turn settings via --settings JSON.
-    if let Some(settings_json) = build_settings_json(settings) {
+    if let Some(settings_json) = build_settings_json(settings, allowed_tools) {
         args.push("--settings".to_string());
         args.push(settings_json);
     }
@@ -197,7 +199,9 @@ pub fn build_claude_args(
 
     // Add --allowedTools (only for non-bypass modes — bypassPermissions already
     // skips all permission checks, and a redundant --allowedTools can interfere).
-    if !bypass_permissions && !allowed_tools.is_empty() {
+    // Never pass the `*` sentinel as an allowlist (a review session with it
+    // gets default mode and no pre-approved tools).
+    if !crate::permissions::is_bypass_tools(allowed_tools) && !allowed_tools.is_empty() {
         args.push("--allowedTools".to_string());
         args.push(allowed_tools.join(","));
     }
@@ -212,10 +216,28 @@ pub fn build_claude_args(
         args.push(instructions.to_string());
     }
 
+    // Per-session additional directories (`/add-dir` / `@add-dir`). Emitted
+    // before `--resume`/`--session-id` so the variadic `--add-dir` flag is
+    // terminated by the next `--*` flag and never consumes the trailing prompt.
+    // Skip any directory already supplied via `extra_claude_flags`.
+    for dir in &settings.additional_dirs {
+        let already_in_extra = settings
+            .extra_claude_flags
+            .iter()
+            .any(|(name, val)| name == "--add-dir" && val.as_deref() == Some(dir.as_str()));
+        if !already_in_extra {
+            args.push("--add-dir".to_string());
+            args.push(dir.clone());
+        }
+    }
+
     // User-toggled extra flags (from the Claude flags settings UI). Inserted
     // before --resume/--session-id and the trailing prompt so the prompt
     // remains the last positional arg.
-    for (name, value) in &settings.extra_claude_flags {
+    // A review session takes no user extra flags (fail closed).
+    for (name, value) in
+        crate::permissions::extra_flags_for_session(review_session, &settings.extra_claude_flags)
+    {
         args.push(name.clone());
         if let Some(v) = value {
             args.push(v.clone());
@@ -243,8 +265,70 @@ pub fn build_claude_args(
     args
 }
 
-pub(super) fn build_settings_json(settings: &AgentSettings) -> Option<String> {
+/// The `--permission-mode` value for a Claude spawn.
+///
+/// Always explicit: without the flag the CLI falls back to the user's
+/// `permissions.defaultMode` from their own Claude settings, so a
+/// `"auto"`, `"acceptEdits"` or `"bypassPermissions"` default there would
+/// silently widen a readonly/standard Claudette session past its
+/// `--allowedTools` list. `"default"` is the CLI's prompt-for-everything
+/// mode (newer CLIs also call it `"manual"` but still accept `"default"`,
+/// which older CLIs require).
+pub(super) fn permission_mode(plan_mode: bool, bypass_permissions: bool) -> &'static str {
+    if plan_mode {
+        "plan"
+    } else if bypass_permissions {
+        "bypassPermissions"
+    } else {
+        "default"
+    }
+}
+
+/// Claude Code's built-in scheduling tools. They keep their schedules inside
+/// the CLI process (session-only), so a wakeup or cron created through them
+/// never reaches Claudette's scheduler store and can't be monitored, paused,
+/// or survive a restart. The Claudette MCP server exposes durable tools under
+/// the same names (`mcp__claudette__ScheduleWakeup`, …).
+pub(crate) const NATIVE_SCHEDULING_TOOLS: &[&str] =
+    &["ScheduleWakeup", "CronCreate", "CronList", "CronDelete"];
+
+/// `--disallowedTools` value hiding [`NATIVE_SCHEDULING_TOOLS`] when the
+/// Claudette MCP server is part of `mcp_config`, so the model can only reach
+/// the durable variants. `None` when the server isn't injected — then the
+/// native tools are the only scheduling path and stay available.
+pub(super) fn native_scheduling_disallow(mcp_config: Option<&str>) -> Option<String> {
+    let cfg: serde_json::Value = serde_json::from_str(mcp_config?).ok()?;
+    cfg.get("mcpServers")?
+        .get(crate::agent_mcp::server::SERVER_NAME)?;
+    Some(NATIVE_SCHEDULING_TOOLS.join(","))
+}
+
+/// Whether a Claude Code spawn is a `review` session. Keyed on the explicit
+/// `AgentSettings::review_session` that callers set from the level; the exact
+/// review tool list counts too, so either signal alone is enough (fail
+/// closed). A review session never runs in bypass mode, so
+/// [`permission_mode`] gives it `default` (or `plan`).
+pub(super) fn is_review_session(settings: &AgentSettings, allowed_tools: &[String]) -> bool {
+    settings.review_session || crate::permissions::is_review_tools(allowed_tools)
+}
+
+/// `allowed_tools` is the spawn's permission level; its
+/// [`crate::permissions::ask_rules_for_session`] rules go in `permissions.ask`
+/// so the user's saved `allow` rules can't widen a restricted session. A
+/// review session asks for every gated tool, even with a `["*"]` list.
+pub(super) fn build_settings_json(
+    settings: &AgentSettings,
+    allowed_tools: &[String],
+) -> Option<String> {
     let mut obj = serde_json::Map::new();
+    let mut permissions = serde_json::Map::new();
+    let ask = crate::permissions::ask_rules_for_session(
+        is_review_session(settings, allowed_tools),
+        allowed_tools,
+    );
+    if !ask.is_empty() {
+        permissions.insert("ask".into(), serde_json::json!(ask));
+    }
     if settings.fast_mode {
         obj.insert("fastMode".to_string(), serde_json::Value::Bool(true));
     }
@@ -255,6 +339,19 @@ pub(super) fn build_settings_json(settings: &AgentSettings) -> Option<String> {
         );
     }
     if let Some(ref hook_bridge) = settings.hook_bridge {
+        use crate::agent_mcp::tools::{factory, progress};
+        if progress::has_trusted_claude_entry(settings.mcp_config.as_deref(), hook_bridge) {
+            // The report tools are safe to pre-approve: the app decides from
+            // the calling session what a call may do (D33 for report_submit).
+            let mut allow = vec![
+                progress::CLAUDE_TOOL_NAME.to_string(),
+                factory::REPORT_SUBMIT_CLAUDE_TOOL.to_string(),
+            ];
+            allow.extend(crate::agent_mcp::tools::documents::claude_preapproved(
+                settings.mcp_config.as_deref(),
+            ));
+            permissions.insert("allow".into(), serde_json::json!(allow));
+        }
         let hook = serde_json::json!({
             "matcher": "",
             "hooks": [{
@@ -280,6 +377,9 @@ pub(super) fn build_settings_json(settings: &AgentSettings) -> Option<String> {
                 }],
             }),
         );
+    }
+    if !permissions.is_empty() {
+        obj.insert("permissions".into(), serde_json::Value::Object(permissions));
     }
     if obj.is_empty() {
         None
@@ -389,6 +489,398 @@ fn build_stdin_message_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ask_rules(args: &[String]) -> Vec<String> {
+        let idx = args
+            .iter()
+            .position(|a| a == "--settings")
+            .expect("--settings missing");
+        let json: serde_json::Value = serde_json::from_str(&args[idx + 1]).unwrap();
+        serde_json::from_value(json["permissions"]["ask"].clone()).unwrap()
+    }
+
+    #[test]
+    fn restricted_levels_gate_unapproved_tools_with_ask_rules() {
+        // Without these the user's saved `allow` rules (or the CLI's
+        // read-only Bash auto-approval) would run tools the level excludes.
+        let settings = AgentSettings::default();
+        for is_resume in [false, true] {
+            let readonly = crate::permissions::tools_for_level("readonly");
+            let args = build_claude_args("s", "hi", is_resume, &readonly, None, &settings, false);
+            let ask = ask_rules(&args);
+            for tool in ["Bash", "Write", "Edit", "NotebookEdit"] {
+                assert!(ask.contains(&tool.to_string()), "readonly: {tool}");
+            }
+
+            let standard = crate::permissions::tools_for_level("standard");
+            let args = build_claude_args("s", "hi", is_resume, &standard, None, &settings, false);
+            let ask = ask_rules(&args);
+            assert!(ask.contains(&"Bash".to_string()));
+            assert!(!ask.contains(&"Write".to_string()));
+            assert!(!ask.contains(&"Edit".to_string()));
+        }
+
+        let full = crate::permissions::tools_for_level("full");
+        let args = build_claude_args("s", "hi", false, &full, None, &settings, false);
+        assert!(!args.iter().any(|a| a == "--settings"));
+    }
+
+    #[test]
+    fn ask_rules_coexist_with_the_reporting_tool_grant() {
+        let settings = AgentSettings {
+            hook_bridge: Some(crate::agent::AgentHookBridge {
+                command: "claudette --agent-hook".into(),
+                socket_addr: "test.sock".into(),
+                hook_token: "test-hook".into(),
+                mcp_server_token: "test-token".into(),
+            }),
+            mcp_config: Some(
+                serde_json::json!({"mcpServers":{"claudette":{
+                    "type":"stdio",
+                    "command":std::env::current_exe().unwrap().to_string_lossy(),
+                    "args":["--agent-mcp"],
+                    "env":{"CLAUDETTE_MCP_SOCKET":"test.sock","CLAUDETTE_MCP_TOKEN":"test-token"}
+                }}})
+                .to_string(),
+            ),
+            ..Default::default()
+        };
+        let readonly = crate::permissions::tools_for_level("readonly");
+        let json: serde_json::Value =
+            serde_json::from_str(&build_settings_json(&settings, &readonly).unwrap()).unwrap();
+        // Both report tools stay pre-approved next to the ask rules (D33).
+        assert_eq!(
+            json["permissions"]["allow"],
+            serde_json::json!([
+                "mcp__claudette__report_agent_progress",
+                "mcp__claudette__report_submit",
+            ])
+        );
+        assert!(
+            json["permissions"]["ask"]
+                .as_array()
+                .unwrap()
+                .contains(&"Bash".into())
+        );
+
+        // A review session: every gated tool asks, both report tools allowed.
+        let review_settings = AgentSettings {
+            review_session: true,
+            ..settings.clone()
+        };
+        for tools in [
+            crate::permissions::tools_for_level("review"),
+            vec!["*".to_string()],
+        ] {
+            let json: serde_json::Value =
+                serde_json::from_str(&build_settings_json(&review_settings, &tools).unwrap())
+                    .unwrap();
+            assert_eq!(
+                json["permissions"],
+                serde_json::json!({
+                    "ask": ["Bash", "PowerShell", "Write", "Edit", "MultiEdit", "NotebookEdit"],
+                    "allow": [
+                        "mcp__claudette__report_agent_progress",
+                        "mcp__claudette__report_submit",
+                    ],
+                }),
+                "{tools:?}"
+            );
+        }
+    }
+
+    /// The eight doc tools are pre-approved with the reporting tool when the
+    /// entry was launched with documents enabled (the Settings toggle is the
+    /// consent), and not when documents were off or unavailable (both give
+    /// `CLAUDETTE_MCP_DOCUMENTS=false`) or the entry is not Claudette's own.
+    #[test]
+    fn doc_tools_are_preapproved_only_when_documents_are_enabled() {
+        use crate::agent_mcp::bridge::BridgeHandle;
+        use crate::agent_mcp::launch::{ServerFeatures, merge_into_mcp_config, server_entry};
+        let handle = BridgeHandle {
+            socket_addr: "test.sock".into(),
+            token: "test-token".into(),
+            hook_token: "test-hook".into(),
+        };
+        let exe = std::env::current_exe().unwrap();
+        let allow = |documents: bool, exe: &str| {
+            let entry = server_entry(
+                exe,
+                &handle,
+                ServerFeatures {
+                    interaction: false,
+                    documents,
+                },
+            );
+            let settings = AgentSettings {
+                mcp_config: Some(merge_into_mcp_config(None, entry).unwrap()),
+                hook_bridge: Some(crate::agent::AgentHookBridge::new(
+                    "claudette --agent-hook".into(),
+                    &handle,
+                )),
+                ..Default::default()
+            };
+            serde_json::from_str::<serde_json::Value>(&build_settings_json(&settings, &[]).unwrap())
+                .unwrap()["permissions"]["allow"]
+                .clone()
+        };
+        let exe = exe.to_string_lossy();
+        assert_eq!(
+            allow(true, &exe),
+            serde_json::json!([
+                "mcp__claudette__report_agent_progress",
+                "mcp__claudette__report_submit",
+                "mcp__claudette__doc_search",
+                "mcp__claudette__doc_guide",
+                "mcp__claudette__doc_create",
+                "mcp__claudette__doc_edit",
+                "mcp__claudette__doc_replace",
+                "mcp__claudette__doc_get",
+                "mcp__claudette__doc_versions",
+                "mcp__claudette__doc_update_meta",
+            ])
+        );
+        assert_eq!(
+            allow(false, &exe),
+            serde_json::json!([
+                "mcp__claudette__report_agent_progress",
+                "mcp__claudette__report_submit",
+            ])
+        );
+        assert!(allow(true, "/somewhere/else").is_null());
+    }
+
+    #[test]
+    fn only_the_injected_reporting_tool_is_preapproved() {
+        let mut settings = AgentSettings {
+            hook_bridge: Some(crate::agent::AgentHookBridge {
+                command: "claudette --agent-hook".into(),
+                socket_addr: "test.sock".into(),
+                hook_token: "test-hook".into(),
+                mcp_server_token: "test-token".into(),
+            }),
+            ..Default::default()
+        };
+        let mut server = serde_json::json!({
+            "type":"stdio", "command":std::env::current_exe().unwrap().to_string_lossy(),
+            "args":["--agent-mcp"], "env":{"CLAUDETTE_MCP_SOCKET":"test.sock","CLAUDETTE_MCP_TOKEN":"test-token"}
+        });
+        let grants = |settings: &AgentSettings| {
+            serde_json::from_str::<serde_json::Value>(&build_settings_json(settings, &[]).unwrap())
+                .unwrap()["permissions"]
+                .clone()
+        };
+        let config =
+            |server| Some(serde_json::json!({"mcpServers":{"claudette":server}}).to_string());
+        assert!(grants(&settings).is_null());
+        settings.mcp_config = config(server.clone());
+        assert_eq!(
+            grants(&settings),
+            serde_json::json!({"allow":[
+                "mcp__claudette__report_agent_progress",
+                "mcp__claudette__report_submit",
+            ]})
+        );
+
+        // An entry carrying the hook-only credential is not Claudette's own.
+        let mut hook_only = server.clone();
+        hook_only["env"]["CLAUDETTE_MCP_TOKEN"] = serde_json::json!("test-hook");
+        settings.mcp_config = config(hook_only);
+        assert!(grants(&settings).is_null());
+
+        server["command"] = serde_json::json!("another-server");
+        settings.mcp_config = config(server);
+        assert!(grants(&settings).is_null());
+    }
+
+    #[test]
+    fn native_scheduling_disallow_requires_claudette_server() {
+        assert_eq!(native_scheduling_disallow(None), None);
+        assert_eq!(native_scheduling_disallow(Some("not json")), None);
+        assert_eq!(
+            native_scheduling_disallow(Some(r#"{"mcpServers":{"other":{}}}"#)),
+            None
+        );
+        assert_eq!(
+            native_scheduling_disallow(Some(r#"{"mcpServers":{"claudette":{}}}"#)).as_deref(),
+            Some("ScheduleWakeup,CronCreate,CronList,CronDelete")
+        );
+    }
+
+    fn level_args(level: &str, plan_mode: bool) -> String {
+        let settings = AgentSettings {
+            plan_mode,
+            review_session: level == "review",
+            ..AgentSettings::default()
+        };
+        build_claude_args(
+            "sid",
+            "hi",
+            false,
+            &crate::permissions::tools_for_level(level),
+            None,
+            &settings,
+            false,
+        )
+        .join(" ")
+    }
+
+    /// `--settings` of a spawn that asks for every gated tool (readonly,
+    /// review) and of `standard`, which pre-approves Write and Edit.
+    const ASK_ALL: &str = r#"{"permissions":{"ask":["Bash","PowerShell","Write","Edit","MultiEdit","NotebookEdit"]}}"#;
+    const ASK_STANDARD: &str =
+        r#"{"permissions":{"ask":["Bash","PowerShell","MultiEdit","NotebookEdit"]}}"#;
+
+    /// Pins the one-shot argv of the three shipped levels: the pre-`review`
+    /// argv plus the factory report tool (D33), an explicit permission mode
+    /// for every level (#1049) and the ask rules of restricted levels (#1050).
+    #[test]
+    fn existing_levels_argv_is_unchanged() {
+        assert_eq!(
+            level_args("readonly", false),
+            format!(
+                "--print --output-format stream-json --verbose --include-partial-messages \
+                 --permission-mode default --settings {ASK_ALL} \
+                 --allowedTools Read,Glob,Grep,WebSearch,WebFetch,AskUserQuestion,ExitPlanMode,\
+                 mcp__claudette__report_submit --session-id sid hi"
+            )
+        );
+        assert_eq!(
+            level_args("standard", false),
+            format!(
+                "--print --output-format stream-json --verbose --include-partial-messages \
+                 --permission-mode default --settings {ASK_STANDARD} \
+                 --allowedTools Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,AskUserQuestion,\
+                 ExitPlanMode,mcp__claudette__report_submit --session-id sid hi"
+            )
+        );
+        assert_eq!(
+            level_args("full", false),
+            "--print --output-format stream-json --verbose --include-partial-messages \
+             --permission-mode bypassPermissions --session-id sid hi"
+        );
+    }
+
+    #[test]
+    fn review_argv_pins_default_permission_mode() {
+        assert_eq!(level_args("review", false), review_one_shot_argv());
+        // Plan mode wins: it is stricter than default, the flag is never
+        // emitted twice, and nothing else in the argv changes.
+        let plan = level_args("review", true);
+        assert_eq!(
+            plan,
+            review_one_shot_argv().replace("--permission-mode default", "--permission-mode plan")
+        );
+        for argv in [level_args("review", false), plan] {
+            assert_eq!(argv.matches("--permission-mode").count(), 1, "{argv}");
+            assert!(!argv.contains("bypassPermissions"), "{argv}");
+        }
+    }
+
+    /// User extra flags as the store holds them, including a blocked flag
+    /// smuggled in as the value of an optional-value flag (`--debug`), which
+    /// the builders push as its own argv token.
+    fn user_extra_flags() -> Vec<(String, Option<String>)> {
+        vec![
+            (
+                "--debug".into(),
+                Some(crate::permissions::SKIP_PERMISSIONS_FLAG.into()),
+            ),
+            ("--permission-mode".into(), Some("bypassPermissions".into())),
+            ("--add-dir".into(), Some("/x".into())),
+        ]
+    }
+
+    fn review_one_shot_argv() -> String {
+        format!(
+            "--print --output-format stream-json --verbose --include-partial-messages \
+             --permission-mode default --settings {ASK_ALL} --allowedTools \
+             Read,Glob,Grep,WebSearch,WebFetch,AskUserQuestion,ExitPlanMode,\
+             Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),\
+             Bash(gh issue view:*),mcp__claudette__report_submit --session-id sid hi"
+        )
+    }
+
+    /// A review session takes no user extra flags at all (fail closed);
+    /// `full` keeps every one of them.
+    #[test]
+    fn review_argv_takes_no_extra_flags() {
+        let build = |level: &str| {
+            let settings = AgentSettings {
+                extra_claude_flags: user_extra_flags(),
+                review_session: level == "review",
+                ..AgentSettings::default()
+            };
+            build_claude_args(
+                "sid",
+                "hi",
+                false,
+                &crate::permissions::tools_for_level(level),
+                None,
+                &settings,
+                false,
+            )
+        };
+        let review = build("review");
+        assert_eq!(review.join(" "), review_one_shot_argv());
+        assert!(
+            !review
+                .iter()
+                .any(|a| a == crate::permissions::SKIP_PERMISSIONS_FLAG)
+        );
+
+        let full = build("full");
+        for kept in [
+            "--debug",
+            crate::permissions::SKIP_PERMISSIONS_FLAG,
+            "bypassPermissions",
+            "--add-dir",
+            "/x",
+        ] {
+            assert!(full.iter().any(|a| a == kept), "{kept} missing in {full:?}");
+        }
+    }
+
+    /// The explicit `review_session` flag alone protects a review spawn's argv
+    /// even when its tool list is not the review list, including the bypass
+    /// sentinel: default mode, no bypass, no `*` allowlist, no extra flags.
+    /// Argv only: with a `["*"]` list, `chat::build_permission_response`
+    /// would still allow the tool requests that reach Claudette. That is
+    /// unreachable today, because every caller derives the tools and
+    /// `review_session` from the same level.
+    #[test]
+    fn review_session_flag_alone_keeps_protections() {
+        for tools in [
+            vec!["Read".to_string(), "mcp__claudette__extra".to_string()],
+            vec!["*".to_string()],
+        ] {
+            let settings = AgentSettings {
+                extra_claude_flags: user_extra_flags(),
+                review_session: true,
+                ..AgentSettings::default()
+            };
+            let argv = build_claude_args("sid", "hi", false, &tools, None, &settings, false);
+            let joined = argv.join(" ");
+            assert!(joined.contains("--permission-mode default"), "{joined}");
+            assert_eq!(joined.matches("--permission-mode").count(), 1, "{joined}");
+            assert!(!joined.contains("bypassPermissions"), "{joined}");
+            assert!(!argv.iter().any(|a| a == "*"), "{joined}");
+            assert!(!argv.iter().any(|a| a == "--debug"), "{joined}");
+            // Every gated tool asks, even with the bypass sentinel.
+            assert_eq!(
+                ask_rules(&argv),
+                [
+                    "Bash",
+                    "PowerShell",
+                    "Write",
+                    "Edit",
+                    "MultiEdit",
+                    "NotebookEdit"
+                ],
+                "{joined}"
+            );
+        }
+    }
 
     #[test]
     fn test_build_args_first_turn_no_tools() {
@@ -528,6 +1020,25 @@ mod tests {
             .position(|a| a == "--model")
             .expect("--model should be present");
         assert_eq!(args[idx + 1], "opus");
+    }
+
+    #[test]
+    fn test_build_args_restricted_levels_pin_default_permission_mode() {
+        // Without an explicit mode the CLI would inherit the user's
+        // `permissions.defaultMode` (e.g. "auto") and widen the session.
+        let settings = AgentSettings::default();
+        for level in ["readonly", "standard"] {
+            let tools = crate::permissions::tools_for_level(level);
+            for is_resume in [false, true] {
+                let args =
+                    build_claude_args("sess-1", "hello", is_resume, &tools, None, &settings, false);
+                let idx = args
+                    .iter()
+                    .position(|a| a == "--permission-mode")
+                    .unwrap_or_else(|| panic!("{level}: --permission-mode missing"));
+                assert_eq!(args[idx + 1], "default", "{level}");
+            }
+        }
     }
 
     #[test]
@@ -1128,6 +1639,31 @@ mod tests {
             Some("hello world"),
             "prompt must remain the last positional arg"
         );
+    }
+
+    #[test]
+    fn test_build_args_emits_additional_dirs_before_session_id_and_dedups() {
+        let settings = AgentSettings {
+            additional_dirs: vec!["/extra/one".to_string(), "/extra/two".to_string()],
+            extra_claude_flags: vec![("--add-dir".to_string(), Some("/extra/one".to_string()))],
+            ..Default::default()
+        };
+        let args = build_claude_args("sess-1", "my prompt", true, &[], None, &settings, false);
+
+        let add_dir_values: Vec<&str> = args
+            .windows(2)
+            .filter(|w| w[0] == "--add-dir")
+            .map(|w| w[1].as_str())
+            .collect();
+        assert_eq!(add_dir_values, vec!["/extra/two", "/extra/one"]);
+
+        let resume_idx = args.iter().position(|a| a == "--resume").unwrap();
+        let last_add_dir_idx = args.iter().rposition(|a| a == "--add-dir").unwrap();
+        assert!(
+            last_add_dir_idx < resume_idx,
+            "--add-dir must appear before --resume so it never swallows the prompt"
+        );
+        assert_eq!(args.last().map(String::as_str), Some("my prompt"));
     }
 
     #[test]

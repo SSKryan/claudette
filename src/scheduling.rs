@@ -30,11 +30,46 @@ impl std::str::FromStr for ScheduledTaskKind {
     }
 }
 
+/// Where a scheduled task dispatches when it fires. Chosen at creation and
+/// recorded on the row (`chat_session_id`, `workspace_id`, `repository_id`,
+/// `create_new_session`, `create_new_workspace`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduleTarget {
+    /// Reuse an existing chat session; its workspace and repository are derived at creation.
+    Session(String),
+    /// Create a fresh chat session in this workspace each time the task fires
+    /// (so a recurring cron gets a clean session per run).
+    NewSessionInWorkspace(String),
+    /// Create a fresh workspace (worktree + branch + default chat session) in
+    /// this repository each time the task fires.
+    NewWorkspaceInRepository(String),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScheduledTask {
     pub id: String,
-    pub chat_session_id: String,
-    pub workspace_id: String,
+    /// Target session for reuse-mode tasks. `None` when `create_new_session`
+    /// or `create_new_workspace` is true — those rows have no session until
+    /// the scheduler creates one at fire time.
+    pub chat_session_id: Option<String>,
+    /// Target workspace for session / new-session tasks. `None` when
+    /// `create_new_workspace` is true — those rows allocate a brand-new
+    /// workspace in `repository_id` at fire time.
+    pub workspace_id: Option<String>,
+    /// Owning repository. Always populated (derived from `workspace_id` for
+    /// workspace-scoped tasks, or chosen directly for `create_new_workspace`
+    /// tasks).
+    #[serde(default)]
+    pub repository_id: String,
+    /// When true, the scheduler creates a brand-new chat session in
+    /// `workspace_id` each time the task fires (so a recurring cron gets a
+    /// clean session per run) instead of dispatching into `chat_session_id`.
+    pub create_new_session: bool,
+    /// When true, the scheduler creates a brand-new workspace (git worktree +
+    /// branch + default chat session) in `repository_id` each time the task
+    /// fires instead of reusing an existing workspace.
+    #[serde(default)]
+    pub create_new_workspace: bool,
     pub kind: ScheduledTaskKind,
     pub name: Option<String>,
     pub prompt: String,
@@ -51,6 +86,77 @@ pub struct ScheduledTask {
     pub last_failed_at: Option<String>,
     pub last_error: Option<String>,
     pub disabled_reason: Option<String>,
+    /// Backend the task was scheduled under. The scheduler passes this
+    /// through to `send_chat_message` so a Codex-chat cron fires
+    /// on its own backend instead of falling through to the global
+    /// `default_agent_backend` app setting. `None` for legacy rows and
+    /// for agent-callable scheduling that chose not to pin a backend —
+    /// those keep the prior global-default behavior.
+    pub backend_id: Option<String>,
+    /// Model id captured at schedule time. Forwarded to
+    /// `send_chat_message` like [`Self::backend_id`].
+    pub model: Option<String>,
+}
+
+/// Fields written when editing a scheduled task that has not yet run.
+#[derive(Debug, Clone)]
+pub struct ScheduledTaskUpdate<'a> {
+    pub target: &'a ScheduleTarget,
+    pub kind: ScheduledTaskKind,
+    pub name: Option<&'a str>,
+    pub prompt: &'a str,
+    pub fire_at: Option<DateTime<Utc>>,
+    pub cron_expr: Option<&'a str>,
+    pub recurring: bool,
+    pub backend_id: Option<&'a str>,
+    pub model: Option<&'a str>,
+}
+
+/// One recorded fire of a [`ScheduledTask`] — scheduled or manual ("Run
+/// now"). `workspace_id` and `chat_session_id` record where the prompt landed
+/// (a fresh workspace/session for new-workspace / new-session tasks); `None`
+/// when the fire failed before one could take it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduledTaskRun {
+    pub id: String,
+    pub task_id: String,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    pub chat_session_id: Option<String>,
+    /// `"scheduled"` or `"manual"`.
+    pub source: String,
+    pub fired_at: String,
+    /// Dispatch error, when the fire didn't start a turn.
+    pub error: Option<String>,
+}
+
+/// `disabled_reason` written when a user pauses a task, so the UI can tell a
+/// deliberate pause apart from an automatic one (failure, archived workspace).
+pub const PAUSED_BY_USER_REASON: &str = "paused";
+
+/// When a paused or auto-disabled task should fire once resumed. Crons get
+/// their next match after `now`; a wakeup keeps its original fire time,
+/// firing right away if that passed while it was paused. A wakeup that
+/// already fired can't be resumed — "Run now" fires it again instead.
+pub fn resume_fire_time(task: &ScheduledTask, now: DateTime<Utc>) -> Result<DateTime<Utc>, String> {
+    match task.kind {
+        ScheduledTaskKind::Cron => task
+            .cron_expr
+            .as_deref()
+            .and_then(|expr| next_cron_run_utc(expr, now))
+            .ok_or_else(|| "cron expression has no upcoming fire time".to_string()),
+        ScheduledTaskKind::Wakeup => {
+            if task.last_fired_at.is_some() && task.disabled_reason.is_none() {
+                return Err("wakeup already fired; use Run now to fire it again".to_string());
+            }
+            Ok(task
+                .fire_at
+                .as_deref()
+                .and_then(|v| DateTime::parse_from_rfc3339(v).ok())
+                .map(|dt| dt.with_timezone(&Utc).max(now))
+                .unwrap_or(now))
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +166,29 @@ pub struct CronFields {
     day_of_month: Vec<u32>,
     month: Vec<u32>,
     day_of_week: Vec<u32>,
+}
+
+impl CronFields {
+    /// Whether `at` (local wall-clock time, to the minute) matches. Uses
+    /// cron's day rule: when both day-of-month and day-of-week are
+    /// restricted, either one matching is enough.
+    pub fn matches(&self, at: &DateTime<Local>) -> bool {
+        let dom_wild = self.day_of_month.len() == 31;
+        let dow_wild = self.day_of_week.len() == 7;
+        let dom = self.day_of_month.contains(&at.day());
+        let dow = self
+            .day_of_week
+            .contains(&at.weekday().num_days_from_sunday());
+        let day = match (dom_wild, dow_wild) {
+            (true, true) => true,
+            (true, false) => dow,
+            (false, true) => dom,
+            (false, false) => dom || dow,
+        };
+        day && self.month.contains(&at.month())
+            && self.hour.contains(&at.hour())
+            && self.minute.contains(&at.minute())
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

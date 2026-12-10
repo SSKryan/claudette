@@ -1,13 +1,20 @@
+pub mod acp;
+pub mod antigravity_acp;
 mod args;
 pub mod background;
 mod binary;
 pub mod codex_app_server;
+pub mod detached_turn;
 mod environment;
 pub mod harness;
 pub mod history_seeder;
 mod naming;
 mod process;
+mod provider_subagents;
+pub mod review_gate;
 mod session;
+pub mod subagent_model;
+pub mod subagent_tracking;
 mod types;
 pub mod workflow_progress;
 
@@ -15,10 +22,24 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent_backend::AgentBackendRuntime;
 
+pub use crate::model::SubagentRunUpdate;
+pub use acp::{
+    AcpDialect, AcpPermissionLevel, AcpSession, AcpSessionOptions, AcpSlashCommand,
+    acp_approval_option_mismatch, acp_approval_response_allows, acp_user_input_response_allows,
+    build_acp_approval_response_payload, build_acp_user_input_response_payload,
+    is_acp_control_input,
+};
+pub use antigravity_acp::{
+    AntigravityAcpOptions, AntigravityAcpSession, AntigravityPermissionLevel,
+    apply_antigravity_acp_env, build_antigravity_approval_response_payload,
+    build_antigravity_approval_response_payload_with_option,
+    build_antigravity_user_input_response_payload, is_antigravity_acp_control_input,
+    normalize_antigravity_reasoning_effort, parse_agy_model_listing,
+};
 pub use args::{build_claude_args, build_stdin_message};
 pub use binary::{
-    resolve_claude_path, resolve_claude_path_blocking, resolve_codex_path,
-    resolve_codex_path_blocking,
+    resolve_agy_path, resolve_agy_path_blocking, resolve_claude_path, resolve_claude_path_blocking,
+    resolve_codex_path, resolve_codex_path_blocking,
 };
 pub use codex_app_server::{
     CodexAppServerOptions, CodexAppServerSession, CodexCreditsSnapshot, CodexPermissionLevel,
@@ -34,12 +55,13 @@ pub use naming::{
     generate_branch_name, generate_session_name, persist_claude_custom_title, sanitize_branch_name,
 };
 pub use process::{AgentEvent, TurnHandle, run_turn, stop_agent, stop_agent_graceful};
+pub use provider_subagents::ChildControlReplay;
 pub use session::PersistentSession;
 pub use types::{
-    AssistantMessage, CompactMetadata, ContentBlock, ControlRequestInner, ControlResponsePayload,
-    Delta, FileAttachment, InnerStreamEvent, StartContentBlock, StreamEvent, TokenUsage,
-    TokenUsageIteration, UserContentBlock, UserEventMessage, UserMessageContent,
-    WorkflowAgentProgress, WorkflowProgressEntry, parse_stream_line,
+    AdvisorResultContent, AssistantMessage, CompactMetadata, ContentBlock, ControlRequestInner,
+    ControlResponsePayload, Delta, FileAttachment, InnerStreamEvent, StartContentBlock,
+    StreamEvent, TokenUsage, TokenUsageIteration, UserContentBlock, UserEventMessage,
+    UserMessageContent, WorkflowAgentProgress, WorkflowProgressEntry, parse_stream_line,
 };
 
 /// Per-turn settings that control CLI flags for the agent subprocess.
@@ -85,6 +107,25 @@ pub struct AgentSettings {
     /// optional_value)`; boolean flags carry `None`. Appended to argv on
     /// every turn after Claudette's own args.
     pub extra_claude_flags: Vec<(String, Option<String>)>,
+    /// True when the session runs at the `review` permission level. Set from
+    /// the level by every caller (not inferred from the tool list), so the
+    /// review protections in the argv builders survive a changed tool list:
+    /// an explicit `--permission-mode default` and no user extra flags.
+    pub review_session: bool,
+    /// Extra directories added to this session via `/add-dir` or `@add-dir`.
+    /// Passed as `--add-dir <dir>` on every Claude Code spawn (fresh or resumed)
+    /// and forwarded to other harnesses via their native mechanisms.
+    #[serde(default)]
+    pub additional_dirs: Vec<String>,
+    /// When false, Claudette does not set `CLAUDE_CODE_ARTIFACT=1` (Settings →
+    /// Agents → Documents → "Turn Claude artifacts off"). True keeps the
+    /// pre-documents behavior.
+    #[serde(default = "default_claude_artifact_opt_in")]
+    pub claude_artifact_opt_in: bool,
+}
+
+fn default_claude_artifact_opt_in() -> bool {
+    true
 }
 
 impl Default for AgentSettings {
@@ -102,13 +143,44 @@ impl Default for AgentSettings {
             backend_runtime: AgentBackendRuntime::default(),
             hook_bridge: None,
             extra_claude_flags: Vec::new(),
+            review_session: false,
+            additional_dirs: Vec::new(),
+            claude_artifact_opt_in: true,
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AgentHookBridge {
     pub command: String,
     pub socket_addr: String,
-    pub token: String,
+    /// Hook-only credential. This is what goes on the agent process env.
+    #[serde(default)]
+    pub hook_token: String,
+    /// The bridge's full token, used only to recognise Claudette's own entry
+    /// in `--mcp-config`. Never put it in a process env.
+    #[serde(alias = "token")]
+    pub mcp_server_token: String,
+}
+
+impl std::fmt::Debug for AgentHookBridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentHookBridge")
+            .field("command", &self.command)
+            .field("socket_addr", &self.socket_addr)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AgentHookBridge {
+    /// Build the hook wiring for one live bridge. `command` is the shell
+    /// command Claude Code runs for each hook.
+    pub fn new(command: String, handle: &crate::agent_mcp::bridge::BridgeHandle) -> Self {
+        Self {
+            command,
+            socket_addr: handle.socket_addr.clone(),
+            hook_token: handle.hook_token.clone(),
+            mcp_server_token: handle.token.clone(),
+        }
+    }
 }

@@ -279,4 +279,109 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("20260814002638_pinned_prompt_launch_options.sql"),
         legacy_version: None,
     },
+    Migration {
+        id: "20261030161412_turn_tool_activity_agent_usage",
+        sql: include_str!("20261030161412_turn_tool_activity_agent_usage.sql"),
+        legacy_version: None,
+    },
+    Migration {
+        id: "20261030150000_agent_scheduled_tasks_backend",
+        sql: include_str!("20261030150000_agent_scheduled_tasks_backend.sql"),
+        legacy_version: None,
+    },
+    Migration {
+        id: "20261030150001_agent_scheduled_tasks_new_session",
+        sql: include_str!("20261030150001_agent_scheduled_tasks_new_session.sql"),
+        legacy_version: None,
+    },
+    Migration {
+        id: "20261030150002_chat_message_scheduled_task",
+        sql: include_str!("20261030150002_chat_message_scheduled_task.sql"),
+        legacy_version: None,
+    },
+    Migration {
+        id: "20261030150003_agent_scheduled_task_runs",
+        sql: include_str!("20261030150003_agent_scheduled_task_runs.sql"),
+        legacy_version: None,
+    },
+    Migration {
+        id: "20261124135223_subagent_runs",
+        sql: include_str!("20261124135223_subagent_runs.sql"),
+        legacy_version: None,
+    },
+    Migration {
+        id: "20261124135722_team_agent_tabs",
+        sql: include_str!("20261124135722_team_agent_tabs.sql"),
+        legacy_version: None,
+    },
+    Migration {
+        id: "20261125184433_turn_usage",
+        sql: include_str!("20261125184433_turn_usage.sql"),
+        legacy_version: None,
+    },
+    Migration {
+        id: "20261125184434_factories",
+        sql: include_str!("20261125184434_factories.sql"),
+        legacy_version: None,
+    },
+    Migration {
+        id: "20261127224927_usage_and_factory_lookup_indexes",
+        sql: include_str!("20261127224927_usage_and_factory_lookup_indexes.sql"),
+        legacy_version: None,
+    },
+    Migration {
+        id: "20261204151154_workspace_sleeping",
+        sql: include_str!("20261204151154_workspace_sleeping.sql"),
+        legacy_version: None,
+    },
+    Migration {
+        id: "20261202205950_child_runs",
+        sql: include_str!("20261202205950_child_runs.sql"),
+        legacy_version: None,
+    },
+    Migration {
+        id: "20261208010855_subagent_model_attribution",
+        sql: include_str!("20261208010855_subagent_model_attribution.sql"),
+        legacy_version: None,
+    },
+    Migration {
+        id: "20261208143541_agent_session_end_reason",
+        sql: include_str!("20261208143541_agent_session_end_reason.sql"),
+        legacy_version: None,
+    },
+    Migration {
+        id: "20261209023826_agent_scheduled_tasks_new_workspace",
+        sql: include_str!("20261209023826_agent_scheduled_tasks_new_workspace.sql"),
+        legacy_version: None,
+    },
+    Migration {
+        id: "20261208013039_factory_run_last_activity",
+        sql: include_str!("20261208013039_factory_run_last_activity.sql"),
+        legacy_version: None,
+    },
+    Migration {
+        id: "20261208013139_factory_proposals",
+        sql: include_str!("20261208013139_factory_proposals.sql"),
+        legacy_version: None,
+    },
+    Migration {
+        id: "20261208202547_factory_delivery_mode",
+        sql: include_str!("20261208202547_factory_delivery_mode.sql"),
+        legacy_version: None,
+    },
+    Migration {
+        id: "20261208162653_documents",
+        sql: include_str!("20261208162653_documents.sql"),
+        legacy_version: None,
+    },
+    Migration {
+        id: "20261209101027_relay_pins",
+        sql: include_str!("20261209101027_relay_pins.sql"),
+        legacy_version: None,
+    },
+    Migration {
+        id: "20261209184654_relay_person_grants",
+        sql: include_str!("20261209184654_relay_person_grants.sql"),
+        legacy_version: None,
+    },
 ];

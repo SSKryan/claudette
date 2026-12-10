@@ -19,11 +19,13 @@
  * exercise every routing branch without touching the real backend.
  */
 
+import { closeStripTerminalTab } from "../components/terminal/terminalTabActions";
 import { ask } from "@tauri-apps/plugin-dialog";
 import {
   archiveChatSession as archiveChatSessionService,
   createChatSession as createChatSessionService,
 } from "../services/tauri";
+import i18n from "../i18n";
 import { useAppStore } from "../stores/useAppStore";
 import type { ChatSession } from "../types/chat";
 // Static import (was previously a `await import(...)` inside
@@ -59,10 +61,10 @@ const DEFAULT_DEPS: ContextActionDeps = {
   archiveChatSession: archiveChatSessionService,
   confirm: (message) =>
     ask(message, {
-      title: "Close session",
+      title: i18n.t("hotkey_close_session_title"),
       kind: "warning",
-      okLabel: "Close",
-      cancelLabel: "Cancel",
+      okLabel: i18n.t("hotkey_close_session_confirm"),
+      cancelLabel: i18n.t("cancel"),
     }),
 };
 
@@ -85,11 +87,11 @@ function formatChatCloseFallbackPrompt(
 ): string {
   switch (kind) {
     case "running":
-      return `This session is still running. Stop and close "${name}"?`;
+      return i18n.t("hotkey_close_running", { name });
     case "active":
-      return `Close active session "${name}"?`;
+      return i18n.t("hotkey_close_active", { name });
     case "last":
-      return `Close the only remaining session "${name}"?`;
+      return i18n.t("hotkey_close_last", { name });
   }
 }
 
@@ -251,7 +253,15 @@ export function executeCloseTab(overrides?: Partial<ContextActionDeps>): void {
     return;
   }
 
-  // 3. Chat: archive the currently-selected session if any.
+  // 3. A selected terminal tab (the terminal view) is next, before the chat
+  //    it covers.
+  const terminalTabId = store.activeTerminalTabId[wsId] ?? null;
+  if (store.terminalViewByWorkspace[wsId] && terminalTabId !== null) {
+    void closeStripTerminalTab(wsId, terminalTabId);
+    return;
+  }
+
+  // 4. Chat: archive the currently-selected session if any.
   const sessionId = store.selectedSessionIdByWorkspaceId[wsId];
   if (!sessionId) return;
   const sessions = store.sessionsByWorkspace[wsId] ?? [];
@@ -272,8 +282,10 @@ export function executeCloseTab(overrides?: Partial<ContextActionDeps>): void {
     // an unsent prompt typed into the composer still trips the confirm
     // dialog instead of being silently archived.
     draft: store.chatDrafts[sessionId] ?? null,
+    // Document pills count as unsent work too.
     pendingAttachmentsCount:
-      (store.pendingAttachmentsBySession[sessionId] ?? []).length,
+      (store.pendingAttachmentsBySession[sessionId] ?? []).length +
+      (store.composerDocRefs[sessionId] ?? []).length,
   });
 
   // The whole flow is async because Tauri's native ask() returns a

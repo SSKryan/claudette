@@ -1,4 +1,6 @@
+import i18n from "../i18n";
 import type { ChatMessage } from "../types/chat";
+import { makeChatMessage } from "./chatMessage";
 import type { SetupResult } from "../types/repository";
 
 /** State of a setup-script run. `running` is the in-flight indicator (rendered
@@ -68,21 +70,7 @@ function blankSystemMessage(
   workspaceId: string,
   content: string,
 ): ChatMessage {
-  return {
-    id: crypto.randomUUID(),
-    workspace_id: workspaceId,
-    chat_session_id: sessionId,
-    role: "System",
-    content,
-    cost_usd: null,
-    duration_ms: null,
-    created_at: new Date().toISOString(),
-    thinking: null,
-    input_tokens: null,
-    output_tokens: null,
-    cache_read_tokens: null,
-    cache_creation_tokens: null,
-  };
+  return makeChatMessage({ workspaceId, sessionId, role: "System", content });
 }
 
 /** Store hooks the recorder needs. Passed in rather than importing the store
@@ -100,18 +88,27 @@ export interface SetupScriptRecorderDeps {
    *  clear. `runAndRecordSetupScript` does the source→label conversion. */
   setRunningSetupScript: (sessionId: string, label: string | null) => void;
   addToast: (message: string) => void;
+  /** Put the workspace's setup-output terminal tab in the tab strip (beside
+   *  the chat, not selected) as the run starts, so the user can watch the
+   *  script's output live. */
+  revealSetupTerminal: (workspaceId: string, sessionId: string) => void;
   /** Display name of the workspace, for the failure toast. */
   workspaceName?: string | null;
 }
 
 function failureToast(deps: SetupScriptRecorderDeps): void {
-  const where = deps.workspaceName ? `“${deps.workspaceName}”` : "this workspace";
-  deps.addToast(`Setup script for ${where} failed — see the transcript`);
+  deps.addToast(
+    deps.workspaceName
+      ? i18n.t("modals:setup_script_failed_toast_named", {
+          name: deps.workspaceName,
+        })
+      : i18n.t("modals:setup_script_failed_toast"),
+  );
 }
 
 /**
  * Mark the session as "setup script running" (so ChatPanel shows the spinner
- * banner), kick off `run()` (typically `() => runWorkspaceSetup(workspaceId)`),
+ * banner), show the workspace's setup terminal tab in the strip, kick off `run()` (typically `() => runWorkspaceSetup(workspaceId)`),
  * and when it settles clear that flag and append the result `System` message —
  * or the catch-path error message, or nothing if no script actually ran. A
  * failed or timed-out run also raises a one-time toast. Fire-and-forget:
@@ -137,6 +134,7 @@ export function runAndRecordSetupScript(opts: {
   // reads `(.claudette.json)` / `(settings)` — matching the completed entry,
   // which `buildSetupScriptContent` writes with the same `sourceLabel`.
   deps.setRunningSetupScript(sessionId, sourceLabel(source));
+  deps.revealSetupTerminal(workspaceId, sessionId);
   run()
     .then((sr) => {
       deps.setRunningSetupScript(sessionId, null);

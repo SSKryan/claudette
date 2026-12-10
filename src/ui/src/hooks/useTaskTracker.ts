@@ -1,3 +1,6 @@
+import i18n from "../i18n";
+import { EMPTY_RUNS, subagentSessionKey, type SubagentRun } from "../types/subagent";
+import { isLiveSubagentStatus, mergeSubagentTaskRuns, type AgentDetails } from "./mergeSubagentTaskRuns";
 import { useMemo } from "react";
 import { useAppStore } from "../stores/useAppStore";
 import type { ToolActivity, CompletedTurn } from "../stores/useAppStore";
@@ -25,6 +28,7 @@ export interface TaskTrackerResult {
 }
 
 export interface TaskRun extends TaskTrackerResult {
+  agent?: AgentDetails;
   id: string;
   sequence: number;
   startedAt?: string;
@@ -54,6 +58,7 @@ export interface TaskTrackerWithHistory {
 }
 
 export interface SubagentTaskRun extends TaskTrackerResult {
+  agent?: AgentDetails;
   /// Stable key for React — sourced from the parent Agent activity's
   /// `toolUseId`. Same `toolUseId` across renders → same key.
   id: string;
@@ -167,7 +172,8 @@ export function processActivities(
       act.toolName !== "TaskUpdate" &&
       act.toolName !== "TaskStop" &&
       act.toolName !== "TodoWrite" &&
-      act.toolName !== "update_plan"
+      act.toolName !== "update_plan" &&
+      act.toolName !== "update_steps"
     ) {
       continue;
     }
@@ -219,7 +225,9 @@ export function processActivities(
           // Orphaned update (TaskCreate result not yet available) — create a stub
           taskMap.set(id, {
             id,
-            description: extractTaskDescription(input) || `Task #${id}`,
+            description:
+              extractTaskDescription(input) ||
+              i18n.t("modals:task_default_description", { id }),
             status: normalizeStatus(rawStatus),
             priority: normalizePriority(input.priority as string | undefined),
             source: "task",
@@ -240,6 +248,15 @@ export function processActivities(
         if (!Array.isArray(todos)) break;
         todoMap.clear();
         for (const task of parseTodoTasks(todos, nextSyntheticId)) {
+          todoMap.set(task.id, task);
+        }
+        break;
+      }
+      case "update_steps": {
+        const steps = input.steps;
+        if (!Array.isArray(steps)) break;
+        todoMap.clear();
+        for (const task of parseStepsTasks(steps, nextSyntheticId)) {
           todoMap.set(task.id, task);
         }
         break;
@@ -278,6 +295,29 @@ function parseTodoTasks(
       description: String(raw.content ?? ""),
       status: normalizeStatus(raw.status as string | undefined),
       priority: normalizePriority(raw.priority as string | undefined),
+      source: "todo",
+    });
+  }
+  return tasks;
+}
+
+function parseStepsTasks(
+  steps: unknown[],
+  nextSyntheticId: { value: number },
+): TrackedTask[] {
+  const tasks: TrackedTask[] = [];
+  for (const item of steps) {
+    if (!item || typeof item !== "object") continue;
+    const raw = item as Record<string, unknown>;
+    const title = String(raw.title ?? raw.content ?? "");
+    if (!title.trim()) continue;
+    const rawStatus = raw.status as string | undefined;
+    const mappedStatus =
+      rawStatus === "skipped" || rawStatus === "failed" ? "cancelled" : rawStatus;
+    tasks.push({
+      id: `_s${nextSyntheticId.value++}`,
+      description: title,
+      status: normalizeStatus(mappedStatus),
       source: "todo",
     });
   }
@@ -408,9 +448,8 @@ function finalizeSnapshotRun(run: SnapshotRunDraft): TaskRun {
 function deriveSubagentRunFromActivity(
   activity: ToolActivity,
   syntheticIdSeed: { value: number },
-): SubagentTaskRun | null {
-  const calls = activity.agentToolCalls;
-  if (!calls || calls.length === 0) return null;
+): SubagentTaskRun {
+  const calls = activity.agentToolCalls ?? [];
 
   const taskMap = new Map<string, TrackedTask>();
   const todoMap = new Map<string, TrackedTask>();
@@ -468,7 +507,9 @@ function deriveSubagentRunFromActivity(
         } else if (id) {
           taskMap.set(id, {
             id,
-            description: extractTaskDescription(input) || `Task #${id}`,
+            description:
+              extractTaskDescription(input) ||
+              i18n.t("modals:task_default_description", { id }),
             status: normalizeStatus(rawStatus),
             priority: normalizePriority(input.priority as string | undefined),
             source: "task",
@@ -491,6 +532,15 @@ function deriveSubagentRunFromActivity(
         }
         break;
       }
+      case "update_steps": {
+        const steps = input.steps;
+        if (!Array.isArray(steps)) break;
+        todoMap.clear();
+        for (const task of parseStepsTasks(steps, syntheticIdSeed)) {
+          todoMap.set(task.id, task);
+        }
+        break;
+      }
       case "update_plan": {
         const plan = input.plan;
         if (!Array.isArray(plan)) break;
@@ -508,8 +558,6 @@ function deriveSubagentRunFromActivity(
   }
 
   const tasks = [...taskMap.values(), ...todoMap.values(), ...planMap.values()];
-  if (tasks.length === 0) return null;
-
   const { label, tooltip } = formatSubagentLabel(activity);
   return {
     ...taskResult(tasks, planMeta.explanation),
@@ -561,7 +609,11 @@ export function formatSubagentLabel(activity: {
     };
   }
   return {
-    label: activity.toolName || `Subagent ${activity.toolUseId.slice(0, 8)}`,
+    label:
+      activity.toolName ||
+      i18n.t("modals:subagent_default_label", {
+        id: activity.toolUseId.slice(0, 8),
+      }),
   };
 }
 
@@ -706,17 +758,20 @@ function deriveTaskStateFromEntries(
         continue;
       }
 
-      if (act.toolName === "TodoWrite") {
+      if (act.toolName === "TodoWrite" || act.toolName === "update_steps") {
         let input: Record<string, unknown>;
         try {
           input = JSON.parse(act.inputJson);
         } catch {
           continue;
         }
-        const todos = input.todos;
-        if (!Array.isArray(todos)) continue;
+        const rawList = act.toolName === "update_steps" ? input.steps : input.todos;
+        if (!Array.isArray(rawList)) continue;
 
-        const tasks = parseTodoTasks(todos, nextSyntheticId);
+        const tasks =
+          act.toolName === "update_steps"
+            ? parseStepsTasks(rawList, nextSyntheticId)
+            : parseTodoTasks(rawList, nextSyntheticId);
         todoMap.clear();
         for (const task of tasks) {
           todoMap.set(task.id, task);
@@ -871,7 +926,7 @@ function deriveTaskStateFromEntries(
   const agentToolUseOrder: string[] = [];
   for (const entry of entries) {
     for (const act of entry.activities) {
-      if (act.toolName !== "Agent") continue;
+      if (act.toolName !== "Agent" && act.toolName !== "Task") continue;
       if (!latestAgentByToolUseId.has(act.toolUseId)) {
         agentToolUseOrder.push(act.toolUseId);
       }
@@ -883,20 +938,28 @@ function deriveTaskStateFromEntries(
   for (const toolUseId of agentToolUseOrder) {
     const entry = latestAgentByToolUseId.get(toolUseId)!;
     const run = deriveSubagentRunFromActivity(entry.act, nextSyntheticId);
-    if (!run) continue;
+    const status = run.status?.toLowerCase() ?? (entry.act.agentResultText ? "completed" : entry.turnId ? "unknown" : "delegated");
+    run.agent = {
+      status,
+      nativeId: entry.act.agentTaskId ?? undefined,
+      summary: entry.act.agentResultText ?? undefined,
+      toolUseId: entry.act.toolUseId,
+    };
+    run.status = status;
     // Normalize the agent status before deciding live-vs-archived.
     // Upstream emits both `"running"` and `"Running"` depending on the
     // pipeline stage, and the in-flight `"starting"` state also counts
     // as live — archiving it would surface a still-spawning teammate
     // as history. Mirrors `toolActivityGroups.groupHasRunningActivity`.
-    const normalizedStatus = (run.status ?? "").toLowerCase();
-    if (normalizedStatus === "running" || normalizedStatus === "starting") {
+    if (isLiveSubagentStatus(status)) {
       subagents.push(run);
     } else {
       history.push({
         tasks: run.tasks,
         completedCount: run.completedCount,
         totalCount: run.totalCount,
+        agent: run.agent,
+        tooltip: run.tooltip,
         id: `subagent-${run.id}`,
         sequence: runSequence++,
         label: run.label,
@@ -923,33 +986,57 @@ export function deriveTasks(
   completedTurns: CompletedTurn[],
   toolActivities: ToolActivity[],
 ): TaskTrackerResult {
+  const acc = createTaskAccumulator();
+  for (const turn of completedTurns) acc.add(turn.activities);
+  acc.add(toolActivities);
+  return acc.result();
+}
+
+/**
+ * Cumulative task state after each completed turn, keyed by turn index, in
+ * one O(n) pass. Turns before the first task-touching turn get no entry, so
+ * the transcript only shows a progress bar once tasks exist.
+ */
+export function deriveTaskProgressByTurn(
+  completedTurns: readonly CompletedTurn[],
+): Map<number, TaskTrackerResult> {
+  const byTurn = new Map<number, TaskTrackerResult>();
+  const acc = createTaskAccumulator();
+  let anyTasksSoFar = false;
+  completedTurns.forEach((turn, i) => {
+    acc.add(turn.activities);
+    anyTasksSoFar ||= turnHasTaskActivity(turn);
+    if (anyTasksSoFar) byTurn.set(i, acc.result());
+  });
+  return byTurn;
+}
+
+/** Task/todo/plan state folded forward across activity batches — the shared
+ *  core of `deriveTasks` and `deriveTaskProgressByTurn`. */
+function createTaskAccumulator() {
   const taskMap = new Map<string, TrackedTask>();
   const todoMap = new Map<string, TrackedTask>();
   const planMap = new Map<string, TrackedTask>();
   const nextSyntheticId = { value: 1 };
   const planMeta: { explanation?: string } = {};
-
-  for (const turn of completedTurns) {
-    processActivities(
-      turn.activities,
-      taskMap,
-      todoMap,
-      nextSyntheticId,
-      planMap,
-      planMeta,
-    );
-  }
-  processActivities(
-    toolActivities,
-    taskMap,
-    todoMap,
-    nextSyntheticId,
-    planMap,
-    planMeta,
-  );
-
-  const tasks = [...taskMap.values(), ...todoMap.values(), ...planMap.values()];
-  return taskResult(tasks, planMeta.explanation);
+  return {
+    add(activities: readonly ToolActivity[]) {
+      processActivities(
+        activities as ToolActivity[],
+        taskMap,
+        todoMap,
+        nextSyntheticId,
+        planMap,
+        planMeta,
+      );
+    },
+    result(): TaskTrackerResult {
+      return taskResult(
+        [...taskMap.values(), ...todoMap.values(), ...planMap.values()],
+        planMeta.explanation,
+      );
+    },
+  };
 }
 
 /**
@@ -978,7 +1065,7 @@ export function finalizeTaskState(
       totalCount: state.current.totalCount,
       id: `final-current-${nextSeq}`,
       sequence: nextSeq++,
-      label: "Open tasks",
+      label: i18n.t("modals:tasks_open_label"),
     });
   }
   for (const sub of state.subagents) {
@@ -986,6 +1073,7 @@ export function finalizeTaskState(
       tasks: sub.tasks,
       completedCount: sub.completedCount,
       totalCount: sub.totalCount,
+      agent: sub.agent,
       id: `final-subagent-${sub.id}`,
       sequence: nextSeq++,
       label: sub.label,
@@ -1005,18 +1093,16 @@ export function finalizeTaskState(
 export function deriveTaskState(
   completedTurns: TaskActivityTurn[],
   toolActivities: ToolActivity[],
+  runs: SubagentRun[] = EMPTY_RUNS,
+  prunedIds?: ReadonlySet<string>,
 ): TaskTrackerWithHistory {
-  if (completedTurns.length === 0 && toolActivities.length === 0) {
-    return EMPTY_WITH_HISTORY;
-  }
-
-  return deriveTaskStateFromEntries([
-    ...completedTurns.map((turn) => ({
-      activities: turn.activities,
-      turnId: turn.id,
-    })),
-    { activities: toolActivities },
-  ]);
+  const state = completedTurns.length || toolActivities.length
+    ? deriveTaskStateFromEntries([
+        ...completedTurns.map((turn) => ({ activities: turn.activities, turnId: turn.id })),
+        { activities: toolActivities },
+      ])
+    : EMPTY_WITH_HISTORY;
+  return mergeSubagentTaskRuns(state, runs, prunedIds);
 }
 
 const TASK_TOOL_NAMES = new Set([
@@ -1025,6 +1111,7 @@ const TASK_TOOL_NAMES = new Set([
   "TaskStop",
   "TodoWrite",
   "update_plan",
+  "update_steps",
 ]);
 
 /** Check whether a completed turn contains any task-related tool calls. */
@@ -1056,11 +1143,20 @@ export function useTaskTrackerWithHistory(
     (s) => (sessionId ? s.toolActivities[sessionId] : null) ?? EMPTY_ACTIVITIES,
   );
 
+  const scopeKey = useAppStore((s) => {
+    const workspace = s.workspaces.find((ws) => ws.id === s.selectedWorkspaceId);
+    return sessionId && workspace?.remote_connection_id !== undefined
+      ? subagentSessionKey(workspace.remote_connection_id, sessionId)
+      : null;
+  });
+  const runs = useAppStore((s) => scopeKey ? s.subagentRuns[scopeKey] ?? EMPTY_RUNS : EMPTY_RUNS);
+  const pruned = useAppStore((s) => scopeKey ? s.prunedSubagentIds[scopeKey] : undefined);
+
   return useMemo(
     () =>
       sessionId
-        ? deriveTaskState(completedTurns, toolActivities)
+        ? deriveTaskState(completedTurns, toolActivities, runs, pruned)
         : EMPTY_WITH_HISTORY,
-    [sessionId, completedTurns, toolActivities],
+    [sessionId, completedTurns, toolActivities, runs, pruned],
   );
 }

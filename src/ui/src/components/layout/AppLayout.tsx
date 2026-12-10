@@ -3,20 +3,30 @@ import {
   selectActiveFileTabPath,
   useAppStore,
 } from "../../stores/useAppStore";
+import { selectTerminalViewActive } from "../../stores/slices/terminalSlice";
 import { Sidebar } from "../sidebar/Sidebar";
 import { ChatPanel } from "../chat/ChatPanel";
+import { FactoryWorkspaceFrame } from "../factory/FactoryWorkspaceFrame";
 import { DiffViewer } from "../diff/DiffViewer";
 import { FileViewer } from "../file-viewer/FileViewer";
-import { TerminalPanel } from "../terminal/TerminalPanel";
+import { TerminalView } from "../terminal/TerminalView";
 import { RightSidebar } from "../right-sidebar/RightSidebar";
+import { TitleBarSidebarToggle } from "../shared/PanelToggles";
 import { FuzzyFinder } from "../fuzzy-finder/FuzzyFinder";
 import { CommandPalette } from "../command-palette/CommandPalette";
 import { Dashboard } from "./Dashboard";
+import { PortfolioPage } from "../factory/portfolio/PortfolioPage";
 import { ModalRouter } from "../modals/ModalRouter";
 import { SettingsPage } from "../settings/SettingsPage";
+import { SchedulerPage } from "../scheduler/SchedulerPage";
+import { DocumentsLibrary } from "../documents/library/DocumentsLibrary";
+import { DocumentPane } from "../documents/pane/DocumentPane";
+import { renderDocumentSelectionBar } from "../chat/documents/DocumentSelectionBar";
 import { ResizeHandle } from "./ResizeHandle";
 import { ToastContainer } from "./Toast";
 import { AppTooltip } from "../shared/AppTooltip";
+import { useSubagentRunSync } from "../../hooks/useSubagentRunSync";
+import { useFactorySync } from "../../hooks/useFactorySync";
 import { useAgentStream } from "../../hooks/useAgentStream";
 import { useWorkflowActivityStatus } from "../../hooks/useWorkflowActivityStatus";
 import { useKeyboardShortcuts } from "../../hooks/useKeyboardShortcuts";
@@ -25,6 +35,7 @@ import { useAutoUpdater } from "../../hooks/useAutoUpdater";
 import { useWorkspaceFileWatcher } from "../../hooks/useWorkspaceFileWatcher";
 import { useWorkspaceEnvironmentPreparation } from "../../hooks/useWorkspaceEnvironmentPreparation";
 import { useQueuedMessageAutoDispatch } from "../../hooks/useQueuedMessageAutoDispatch";
+import { useDocumentsSync } from "../../hooks/useDocumentsSync";
 import styles from "./AppLayout.module.css";
 
 export function AppLayout() {
@@ -37,14 +48,21 @@ export function AppLayout() {
   const selectedWorkspaceId = useAppStore((s) => s.selectedWorkspaceId);
   const diffSelectedFile = useAppStore((s) => s.diffSelectedFile);
   const allFilesOpenedFile = useAppStore(selectActiveFileTabPath);
-  const terminalPanelVisible = useAppStore((s) => s.terminalPanelVisible);
-  const terminalHeight = useAppStore((s) => s.terminalHeight);
-  const setTerminalHeight = useAppStore((s) => s.setTerminalHeight);
+  const terminalViewActive = useAppStore(selectTerminalViewActive);
+  const activeTerminalTabId = useAppStore((s) =>
+    s.selectedWorkspaceId ? (s.activeTerminalTabId[s.selectedWorkspaceId] ?? null) : null,
+  );
   const settingsOpen = useAppStore((s) => s.settingsOpen);
+  const schedulerOpen = useAppStore((s) => s.schedulerOpen);
+  const documentsOpen = useAppStore((s) => s.documentsOpen);
+  const documentPane = useAppStore((s) => s.documentPane);
+  const factoryPortfolioRepoId = useAppStore((s) => s.factoryPortfolioRepoId);
   const fuzzyFinderOpen = useAppStore((s) => s.fuzzyFinderOpen);
   const commandPaletteOpen = useAppStore((s) => s.commandPaletteOpen);
 
   useAgentStream();
+  useSubagentRunSync();
+  useFactorySync();
   useWorkflowActivityStatus();
   useKeyboardShortcuts();
   useBranchRefresh();
@@ -52,15 +70,20 @@ export function AppLayout() {
   useWorkspaceFileWatcher();
   useWorkspaceEnvironmentPreparation();
   useQueuedMessageAutoDispatch();
+  useDocumentsSync();
 
 
   // Main-pane priority: an explicitly opened file from the Files tree
-  // takes precedence over a diff selection, and a diff selection takes
-  // precedence over the chat view. Selecting a chat-session or diff tab
-  // in the shared tab strip dispatches `clearActiveFileTab`, which
-  // releases the file viewer's hold so the lower-priority pane is shown.
+  // takes precedence over a diff selection, a diff selection over a
+  // selected terminal tab, and a terminal tab over the chat view. Selecting
+  // a tab in the shared tab strip releases the higher-priority selections
+  // (`clearActiveFileTab`, the slices' terminal-view handling) so the tab
+  // the user picked is what shows.
   const showFileViewer = allFilesOpenedFile !== null;
   const showDiff = !showFileViewer && diffSelectedFile !== null;
+  const showTerminal =
+    !showFileViewer && !showDiff && terminalViewActive && activeTerminalTabId !== null;
+  const terminalVisible = !schedulerOpen && !documentsOpen && selectedWorkspaceId !== null && showTerminal;
 
   // Ref for the .main flex container — CSS variables are set here.
   const mainRef = useRef<HTMLDivElement>(null);
@@ -73,8 +96,7 @@ export function AppLayout() {
     if (!el) return;
     el.style.setProperty("--sidebar-w", `${sidebarWidth}px`);
     el.style.setProperty("--right-sidebar-w", `${rightSidebarWidth}px`);
-    el.style.setProperty("--terminal-h", `${terminalHeight}px`);
-  }, [sidebarWidth, rightSidebarWidth, terminalHeight, sidebarVisible, rightSidebarVisible, terminalPanelVisible]);
+  }, [sidebarWidth, rightSidebarWidth, sidebarVisible, rightSidebarVisible]);
 
   const handleLeftResizeEnd = useCallback((finalWidth: number) => {
     setSidebarWidth(finalWidth);
@@ -83,10 +105,6 @@ export function AppLayout() {
   const handleRightResizeEnd = useCallback((finalWidth: number) => {
     setRightSidebarWidth(finalWidth);
   }, [setRightSidebarWidth]);
-
-  const handleTerminalResizeEnd = useCallback((finalHeight: number) => {
-    setTerminalHeight(finalHeight);
-  }, [setTerminalHeight]);
 
   // Lazy-mount SettingsPage: defer initial mount until the user first opens
   // settings, then keep it mounted so subsequent toggles are instant.
@@ -106,7 +124,7 @@ export function AppLayout() {
           ALWAYS mounted.  We swap visibility via CSS display:none so
           opening settings never unmounts the workspace tree —
           unmounting would destroy xterm instances and kill PTY children
-          (same rationale as the terminal panel toggle below).
+          (same rationale as the always-mounted terminal view below).
         */}
         {settingsMounted && (
           <div className={`${styles.viewPanel} ${settingsOpen ? "" : styles.hidden}`}>
@@ -114,6 +132,7 @@ export function AppLayout() {
           </div>
         )}
         <div className={`${styles.viewPanel} ${settingsOpen ? styles.hidden : ""}`}>
+          <TitleBarSidebarToggle />
           <div
             className={`${styles.sidebar} ${sidebarVisible ? "" : styles.sidebarHidden}`}
             aria-hidden={!sidebarVisible}
@@ -134,7 +153,14 @@ export function AppLayout() {
           )}
           <div className={styles.center}>
             <div className={styles.content}>
-              {selectedWorkspaceId ? (
+              {/* The Loops and Schedules view replaces the workspace/dashboard
+                  content but, like the Dashboard, keeps the sidebar +
+                  PanelHeader + panel toggle chrome in place. */}
+              {schedulerOpen ? (
+                <SchedulerPage />
+              ) : documentsOpen ? (
+                <DocumentsLibrary />
+              ) : selectedWorkspaceId ? (
                 <>
                   <div
                     className={`${styles.contentPanel} ${
@@ -154,47 +180,44 @@ export function AppLayout() {
                   </div>
                   <div
                     className={`${styles.contentPanel} ${
-                      !showFileViewer && !showDiff ? "" : styles.contentPanelHidden
+                      !showFileViewer && !showDiff && !showTerminal
+                        ? ""
+                        : styles.contentPanelHidden
                     }`}
-                    aria-hidden={showFileViewer || showDiff}
+                    aria-hidden={showFileViewer || showDiff || showTerminal}
                   >
-                    <ChatPanel />
+                    <FactoryWorkspaceFrame>
+                      <ChatPanel />
+                    </FactoryWorkspaceFrame>
                   </div>
                 </>
+              ) : factoryPortfolioRepoId ? (
+                <PortfolioPage repositoryId={factoryPortfolioRepoId} />
               ) : (
                 <Dashboard />
               )}
-            </div>
-            {/*
-              Always mount the terminal panel; drive visibility via a CSS
-              class. TerminalPanel owns every live xterm/PTY instance across
-              workspaces, so unmounting it on collapse, dashboard/project view,
-              or settings swaps would dispose xterm instances and kill PTY
-              children. The ResizeHandle has no state worth preserving and is
-              only useful when a selected workspace's panel is visible, so we
-              conditionally render it.
-            */}
-            {selectedWorkspaceId && terminalPanelVisible && (
-              <ResizeHandle
-                direction="vertical"
-                targetRef={mainRef}
-                cssVar="--terminal-h"
-                min={100}
-                max={800}
-                invert
-                onResizeEnd={handleTerminalResizeEnd}
-              />
-            )}
-            <div
-              className={`${styles.terminal} ${
-                selectedWorkspaceId && terminalPanelVisible ? "" : styles.terminalHidden
-              }`}
-              aria-hidden={!selectedWorkspaceId || !terminalPanelVisible}
-            >
-              <TerminalPanel />
+              {/*
+                The terminal view sits outside the ternary above so it stays
+                mounted on the dashboard, in the scheduler and with no
+                workspace selected: TerminalPanel owns every live xterm/PTY
+                across workspaces, and unmounting it would dispose them and
+                kill their shells. Visibility is CSS only.
+              */}
+              <div
+                className={`${styles.contentPanel} ${
+                  terminalVisible ? "" : styles.contentPanelHidden
+                }`}
+                aria-hidden={!terminalVisible}
+                data-testid="terminal-view"
+              >
+                <TerminalView workspaceId={schedulerOpen ? null : selectedWorkspaceId} />
+              </div>
             </div>
           </div>
-          {selectedWorkspaceId && (
+          {!schedulerOpen && !documentsOpen && selectedWorkspaceId && documentPane && (
+            <DocumentPane pane={documentPane} renderSelectionActions={renderDocumentSelectionBar} />
+          )}
+          {!schedulerOpen && !documentsOpen && selectedWorkspaceId && (
             <>
               {rightSidebarVisible && (
                 <ResizeHandle

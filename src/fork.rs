@@ -251,6 +251,7 @@ async fn fork_after_worktree(
         // to the UI render the new fork at the right sidebar position.
         sort_order: 0,
         input_values: source_ws.input_values.clone(),
+        sleeping: false,
     };
     db.insert_workspace(&new_ws)?;
     if let Some(o) = db.lookup_workspace_sort_order(&new_ws.id)? {
@@ -371,6 +372,7 @@ fn copy_history(
             output_tokens: msg.output_tokens,
             cache_read_tokens: msg.cache_read_tokens,
             cache_creation_tokens: msg.cache_creation_tokens,
+            scheduled_task_id: msg.scheduled_task_id.clone(),
         };
         db.insert_chat_message(&copied)?;
     }
@@ -463,6 +465,11 @@ fn copy_history(
                     agent_thinking_blocks_json: a.agent_thinking_blocks_json.clone(),
                     agent_result_text: a.agent_result_text.clone(),
                     workflow_progress_json: a.workflow_progress_json.clone(),
+                    agent_total_tokens: a.agent_total_tokens,
+                    agent_duration_ms: a.agent_duration_ms,
+                    agent_model: a.agent_model.clone(),
+                    agent_model_source: a.agent_model_source.clone(),
+                    agent_context_window: a.agent_context_window,
                 })
                 .collect();
             db.insert_turn_tool_activities(&remapped)?;
@@ -650,6 +657,7 @@ mod tests {
             created_at: String::new(),
             sort_order: 0,
             input_values: None,
+            sleeping: false,
         }
     }
 
@@ -678,6 +686,7 @@ mod tests {
             output_tokens: None,
             cache_read_tokens: None,
             cache_creation_tokens: None,
+            scheduled_task_id: None,
         }
     }
 
@@ -748,6 +757,11 @@ mod tests {
             agent_thinking_blocks_json: "[]".into(),
             agent_result_text: None,
             workflow_progress_json: "[]".into(),
+            agent_total_tokens: None,
+            agent_duration_ms: None,
+            agent_model: None,
+            agent_model_source: None,
+            agent_context_window: None,
         }])
         .unwrap();
         db.insert_turn_tool_activities(&[TurnToolActivity {
@@ -769,6 +783,11 @@ mod tests {
             agent_thinking_blocks_json: "[]".into(),
             agent_result_text: None,
             workflow_progress_json: "[]".into(),
+            agent_total_tokens: None,
+            agent_duration_ms: None,
+            agent_model: None,
+            agent_model_source: None,
+            agent_context_window: None,
         }])
         .unwrap();
         db
@@ -1198,6 +1217,7 @@ mod tests {
             created_at: String::new(),
             sort_order: 0,
             input_values: None,
+            sleeping: false,
         };
         db.insert_workspace(&source_ws).unwrap();
 
@@ -1221,6 +1241,7 @@ mod tests {
             output_tokens: None,
             cache_read_tokens: None,
             cache_creation_tokens: None,
+            scheduled_task_id: None,
         })
         .unwrap();
         db.insert_checkpoint(&ConversationCheckpoint {

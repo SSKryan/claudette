@@ -8,10 +8,11 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
-import { ChevronRight } from "lucide-react";
+import { Icon } from "../ui";
 
 import { useAppStore } from "../../stores/useAppStore";
 import { viewportLayoutSize, viewportToFixed } from "../../utils/zoom";
+import i18n from "../../i18n";
 import { clampMenuToViewport } from "./contextMenuUtils";
 import styles from "./ContextMenu.module.css";
 
@@ -23,6 +24,8 @@ export type ContextMenuItem =
       icon?: ReactNode;
       shortcut?: string;
       disabled?: boolean;
+      /** Shown as the tooltip while the item is disabled, saying why. */
+      disabledReason?: string;
       variant?: "default" | "danger";
       closeOnSelect?: boolean;
     }
@@ -253,7 +256,7 @@ export function ContextMenu({
       if (item.closeOnSelect !== false) onClose();
     } catch (err) {
       console.error("Context menu action failed:", err);
-      useAppStore.getState().addToast(`Action failed: ${String(err)}`);
+      useAppStore.getState().addToast(i18n.t("context_menu_action_failed", { error: String(err) }));
     } finally {
       if (mountedRef.current) {
         setPendingIndex(null);
@@ -307,10 +310,10 @@ export function ContextMenu({
           >
             {item.icon ? <span className={styles.icon}>{item.icon}</span> : null}
             <span className={styles.label}>{item.label}</span>
-            <ChevronRight
-              size={12}
+            <Icon
+              name="chevron-right"
+              size={14}
               className={styles.submenuChevron}
-              aria-hidden="true"
             />
           </button>
         );
@@ -322,7 +325,7 @@ export function ContextMenu({
           ref={(el) => options.assignRef?.(i, el)}
           type="button"
           role="menuitem"
-          title={item.label}
+          title={item.disabled && item.disabledReason ? item.disabledReason : item.label}
           className={`${styles.item} ${item.variant === "danger" ? styles.danger : ""}`}
           disabled={disabled}
           onMouseEnter={() => options.onItemEnter?.(i, item)}

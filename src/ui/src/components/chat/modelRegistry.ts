@@ -29,7 +29,7 @@ export type Model = {
   readonly supportsEffort?: boolean;
   readonly supportsFastMode?: boolean;
   /** Maximum total tokens this model can hold across input + cache + output.
-   *  Used by the ContextMeter to compute utilization as a percentage. */
+   *  Used by the context meter (SegmentedMeter) to compute utilization as a percentage. */
   readonly contextWindowTokens: number;
 };
 
@@ -39,12 +39,13 @@ export function is1mContextModel(modelId: string): boolean {
 }
 
 const NON_1M_FALLBACKS: Record<string, string> = {
-  // No `opus` entry: Opus 5 is natively 1M with no 200K variant to fall back
-  // to, so `get1mFallback("opus")` correctly returns "opus" unchanged.
+  // No `opus` entry: Opus 5.5 is natively 1M with no 200K variant to fall back
+  // to, so `get1mFallback("opus")` correctly returns "opus" unchanged. The same
+  // goes for the demoted `claude-opus-5` row — Opus 5 was already natively 1M.
   // No `sonnet` entry: Sonnet 5 is natively 1M with no 200K variant to fall
   // back to, so `get1mFallback("sonnet")` correctly returns "sonnet" unchanged.
-  // No `claude-fable-5-1` entry either, for the same reason — Fable 5.1's 1M
-  // window is its default, not an opt-in `[1m]` selection.
+  // No `claude-fable-5-2` / `claude-fable-5-1` entries either, for the same
+  // reason — their 1M window is the default, not an opt-in `[1m]` selection.
   "claude-fable-5[1m]": "claude-fable-5",
   "claude-opus-4-8[1m]": "claude-opus-4-8",
   "claude-opus-4-7[1m]": "claude-opus-4-7",
@@ -60,36 +61,47 @@ export const MODELS: readonly Model[] = [
   // 1M context billing per Anthropic's Claude Code docs (Model configuration → Extended context):
   //   Max/Team/Enterprise → legacy Opus 4.8 1M is included with subscription; legacy Sonnet 4.6 1M is extra usage.
   //   Pro                → both legacy Opus 4.8 1M and legacy Sonnet 4.6 1M are extra usage.
-  // Opus 5, Sonnet 5 and Fable 5.1 are exceptions: their 1M windows are native and included
-  // at standard pricing on every plan, so none of them carries an `extraUsage` indicator
-  // (see the `opus`, `sonnet` and `claude-fable-5-1` rows below).
+  // Opus 5.5, Opus 5, Sonnet 5, Fable 5.2 and Fable 5.1 are exceptions: their 1M windows are
+  // native and included at standard pricing on every plan, so none of them carries an
+  // `extraUsage` indicator (see the `opus`, `claude-opus-5`, `sonnet`, `claude-fable-5-2`
+  // and `claude-fable-5-1` rows below).
   // The `extraUsage` flag tracks subscription-quota inclusion, not per-token API price.
   // We optimize for Max/Team/Enterprise (Claudette's primary audience), so only legacy
   // Sonnet 4.6 1M carries the indicator; Pro users selecting legacy Opus 4.8 1M see no
   // warning even though it counts against their extra-usage allotment.
-  // `opus` is the bare alias the Claude CLI resolves to the latest Opus — now Opus 5,
-  // which (like Sonnet 5) runs natively at 1M context with no 200K variant, no `[1m]`
-  // suffix to select, and no usage credits on any plan — Anthropic recommends it as
-  // Claude Code's default. So unlike Opus 4.8, there is no separate concrete
-  // `claude-opus-5` row: the alias itself is the 1M model.
-  { id: "opus", label: "Opus 5", group: "Claude Code", extraUsage: false, contextWindowTokens: 1_000_000 },
+  // `opus` is the bare alias the Claude CLI resolves to the latest Opus — now Opus 5.5,
+  // which (like Opus 5 and Sonnet 5) runs natively at 1M context with no 200K variant, no
+  // `[1m]` suffix to select, and no usage credits on any plan — Anthropic recommends it
+  // as Claude Code's default. So unlike Opus 4.8, there is no separate concrete
+  // `claude-opus-5-5` row: the alias itself is the 1M model.
+  { id: "opus", label: "Opus 5.5", group: "Claude Code", extraUsage: false, contextWindowTokens: 1_000_000 },
   // `sonnet` is the bare alias the Claude CLI resolves to the latest Sonnet — now Sonnet 5,
   // which runs natively at 1M context (no 200K variant, no `[1m]` suffix to select, no usage
   // credits on any plan — Claude Code model-config docs, "Sonnet 5 context window"). So unlike
   // Sonnet 4.6, there is no separate 1M row: the alias itself is the 1M model.
   { id: "sonnet", label: "Sonnet 5", group: "Claude Code", extraUsage: false, contextWindowTokens: 1_000_000 },
   { id: "haiku", label: "Haiku 4.5", group: "Claude Code", extraUsage: false, contextWindowTokens: 200_000 },
-  // Fable 5.1 is the current Fable — Anthropic's most capable widely released model,
-  // Opus-class effort support incl. xhigh/max. Like Opus 5 and Sonnet 5, its 1M window
+  // Fable 5.2 is the current Fable — Anthropic's most capable widely released model,
+  // full effort support incl. xhigh/max, and the first non-Opus model to carry fast
+  // mode (GA on Fable 5.2, no beta header). Like Opus 5.5 and Fable 5.1, its 1M window
   // is the default *and* the maximum, so there is no 200K row and no `[1m]` variant to
   // select. The Fable family has no bare alias: the concrete id carries through to the
   // Claude CLI `--model` arg and passes the `claude-` prefix gate in `gateway_translate.rs`.
-  { id: "claude-fable-5-1", label: "Fable 5.1", group: "Claude Code", extraUsage: false, contextWindowTokens: 1_000_000 },
+  { id: "claude-fable-5-2", label: "Fable 5.2", group: "Claude Code", extraUsage: false, contextWindowTokens: 1_000_000 },
+  // Fable 5.1 demoted to the "More" disclosure when Fable 5.2 became the current Fable.
+  // It stays natively 1M (single row, no `[1m]` variant) and keeps the effort support it
+  // had; it never had fast mode, and does not gain it from Fable 5.2.
+  { id: "claude-fable-5-1", label: "Fable 5.1", group: "Claude Code", extraUsage: false, legacy: true, contextWindowTokens: 1_000_000 },
   // Fable 5 demoted to the "More" disclosure when Fable 5.1 became the current Fable.
   // Both context sizes stay pinned (Fable 5 defaults to 200K and needs the `[1m]`
   // suffix for its 1M window) so the ids survive the promotion.
   { id: "claude-fable-5", label: "Fable 5", group: "Claude Code", extraUsage: false, legacy: true, contextWindowTokens: 200_000 },
   { id: "claude-fable-5[1m]", label: "Fable 5 1M", group: "Claude Code", extraUsage: false, legacy: true, contextWindowTokens: 1_000_000 },
+  // Opus 5 demoted to the "More" disclosure when `opus` moved to Opus 5.5. While the alias
+  // pointed at it there was no concrete row (the alias *was* Opus 5), so the pinned id is
+  // added here to keep Opus 5 selectable. It stays natively 1M with no 200K variant, so a
+  // single row and no `[1m]` suffix — the same shape as `claude-fable-5-1`.
+  { id: "claude-opus-5", label: "Opus 5", group: "Claude Code", extraUsage: false, legacy: true, contextWindowTokens: 1_000_000 },
   // Opus 4.8 demoted to the "More" disclosure when `opus` moved to Opus 5. Both the
   // 200K default and 1M variant are pinned here (the paths the `opus` alias used to
   // resolve to for each context size) so they survive the alias move.
@@ -127,6 +139,11 @@ export interface BackendRegistrySource {
   };
   manual_models: BackendRegistryModel[];
   discovered_models: BackendRegistryModel[];
+  /** The backend card's default model. Always listed, hidden or not. */
+  default_model?: string | null;
+  /** Model ids the user unchecked in Settings. Empty / undefined lists
+   *  every model. Mirror of `AgentBackendConfig.hidden_models`. */
+  hidden_models?: readonly string[];
   /** Persisted runtime override. When undefined / null, the kind's
    *  default applies. Mirror of `AgentBackendConfig.runtime_harness`. */
   runtime_harness?: string | null;
@@ -144,6 +161,8 @@ export const DEFAULT_HARNESS_BY_KIND: Readonly<Record<string, string>> = {
   openai_api: "claude_code",
   custom_openai: "claude_code",
   codex_native: "codex_app_server",
+  antigravity: "antigravity_acp",
+  custom_acp: "acp",
 };
 
 /** Sanctioned harnesses per kind. Mirror of `availableHarnessesForKind`
@@ -158,6 +177,8 @@ export const AVAILABLE_HARNESSES_BY_KIND: Readonly<Record<string, readonly strin
   openai_api: ["claude_code"],
   custom_openai: ["claude_code"],
   codex_native: ["codex_app_server"],
+  antigravity: ["antigravity_acp"],
+  custom_acp: ["acp"],
 };
 
 /**
@@ -272,10 +293,14 @@ export function shouldExposeBackendModels(
   backend: BackendRegistrySource,
   alternativeBackendsEnabled: boolean,
   codexEnabled = false,
+  antigravityEnabled = false,
 ): boolean {
   if (!backend.enabled || backend.id === "anthropic") return false;
   if (backend.kind === "codex_subscription") return false;
   if (backend.kind === "codex_native") return codexEnabled;
+  // Antigravity has its own switch, like Codex; Agent providers covers
+  // only Ollama, OpenAI API and custom providers.
+  if (backend.kind === "antigravity") return antigravityEnabled;
   return alternativeBackendsEnabled;
 }
 
@@ -283,28 +308,127 @@ export function buildModelRegistry(
   alternativeBackendsEnabled: boolean,
   backends: readonly BackendRegistrySource[],
   codexEnabled = false,
+  antigravityEnabled = false,
 ): readonly Model[] {
   let models: Model[] | undefined;
+  const groupLabels = distinctBackendLabels(backends);
   for (const backend of backends) {
     if (!shouldExposeBackendModels(
       backend,
       alternativeBackendsEnabled,
       codexEnabled,
+      antigravityEnabled,
     )) continue;
-    const backendModels =
-      backend.discovered_models.length > 0
-        ? backend.discovered_models
-        : backend.manual_models;
     const target = models ??= [...MODELS];
-    collectFlatBackendModels(backend, backendModels, target);
+    collectFlatBackendModels(
+      backend,
+      resolvePickerModels(backend),
+      target,
+      groupLabels.get(backend.id) ?? backendGroupLabel(backend),
+    );
   }
   return models ?? MODELS;
 }
 
+function backendGroupLabel(backend: Pick<BackendRegistrySource, "label" | "kind">): string {
+  return backend.kind === "codex_native" ? "Codex" : backend.label;
+}
+
+/**
+ * Display names for `backends`, keyed by id, with repeats numbered: the
+ * second "example.com" becomes "example.com (2)".
+ *
+ * The picker groups models under their provider's name, so two providers
+ * with the same name would be merged into one list with no way to tell
+ * their models apart, which happens as soon as two API endpoints on the
+ * same host are added. Settings uses the same names for its endpoint tabs,
+ * so a tab and its picker group always read alike. Numbering counts every
+ * backend given, enabled or not, which keeps a name stable when another
+ * endpoint is switched off.
+ */
+export function distinctBackendLabels(
+  backends: readonly Pick<BackendRegistrySource, "id" | "label" | "kind">[],
+): Map<string, string> {
+  const seen = new Map<string, number>();
+  const labels = new Map<string, string>();
+  for (const backend of backends) {
+    const label = backendGroupLabel(backend);
+    // The legacy Codex gateway row is never listed anywhere, so it must not
+    // take the plain "Codex" name from the native Codex backend.
+    if (backend.kind === "codex_subscription") {
+      labels.set(backend.id, label);
+      continue;
+    }
+    const count = (seen.get(label) ?? 0) + 1;
+    seen.set(label, count);
+    labels.set(backend.id, count === 1 ? label : `${label} (${count})`);
+  }
+  return labels;
+}
+
+type PickerModels = {
+  models: readonly BackendRegistryModel[];
+  /** Ids the user chose by hand (left checked in a narrowed list, or typed
+   *  as a custom id). These are never demoted behind the "More" disclosure. */
+  chosenIds: ReadonlySet<string>;
+};
+
+const NO_CHOSEN_IDS: ReadonlySet<string> = new Set();
+
+function resolvePickerModels(backend: BackendRegistrySource): PickerModels {
+  const discovered = backend.discovered_models;
+  const custom = backend.kind === "openai_api" ? backend.manual_models : [];
+  if (discovered.length === 0 && custom.length === 0) {
+    return { models: backend.manual_models, chosenIds: NO_CHOSEN_IDS };
+  }
+  const hidden = new Set(backend.hidden_models ?? []);
+  const candidates = [...discovered, ...custom];
+  const listed =
+    hidden.size === 0
+      ? candidates
+      : candidates.filter(
+          (model) => !hidden.has(model.id) || model.id === backend.default_model,
+        );
+  const narrowed = listed.length < candidates.length;
+  if (!narrowed && custom.length === 0) {
+    return { models: listed, chosenIds: NO_CHOSEN_IDS };
+  }
+  return {
+    models: listed,
+    chosenIds: new Set((narrowed ? listed : custom).map((model) => model.id)),
+  };
+}
+
+/**
+ * The models a backend contributes to the picker, before ranking.
+ *
+ * - **Discovery wins over seeds.** With nothing discovered, the manual
+ *   entries stand in (seeded fallbacks, or a card that was never refreshed).
+ * - **Unchecked models are left out.** An OpenAI-compatible endpoint can
+ *   report hundreds of models; the ones the user unchecked in Settings
+ *   (`hidden_models`) are dropped. A model the backend starts reporting
+ *   later is listed until it is unchecked too.
+ * - **The default model always shows**, so the id a new session resolves to
+ *   is never missing from the picker.
+ * - **Custom ids list alongside discovered ones.** On `openai_api` the
+ *   manual entries are ids the user typed because the endpoint doesn't
+ *   report them, so they are added to the discovered models instead of
+ *   being replaced by them.
+ *
+ * This only decides what is *listed*. The Rust resolver still accepts any id
+ * the backend reports, checked or not.
+ */
+export function pickerBackendModels(
+  backend: BackendRegistrySource,
+): readonly BackendRegistryModel[] {
+  return resolvePickerModels(backend).models;
+}
+
 function collectFlatBackendModels(
   backend: BackendRegistrySource,
-  backendModels: readonly BackendRegistryModel[],
+  { models: backendModels, chosenIds }: PickerModels,
   target: Model[],
+  providerDisplayLabel: string,
 ): void {
   const rankedModels = rankBackendModels(backendModels);
   const primaryVersions = primaryVersionKeysByPrefix(rankedModels);
@@ -316,8 +440,10 @@ function collectFlatBackendModels(
     if (!model.id || seen.has(model.id)) continue;
     seen.add(model.id);
     const isNativeCodex = backend.kind === "codex_native";
-    const providerDisplayLabel = isNativeCodex ? "Codex" : backend.label;
-    const isOlderBackendVersion = entry.parsed
+    // A model the user picked by hand stays in the primary list however
+    // old its version band looks: hiding it behind "More" would undo the
+    // choice.
+    const isOlderBackendVersion = entry.parsed && !chosenIds.has(model.id)
       ? !primaryVersions.get(entry.parsed.prefix)?.has(entry.parsed.versionKey)
       : false;
     target.push({

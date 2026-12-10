@@ -1,7 +1,24 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { PluginSettingsIntent } from "../../types/plugins";
 import type { SlashCommand } from "../../services/tauri";
+
+// /loop and /schedule call these two services on the happy path; stub them so
+// the handler logic (interval→cron, local-time parsing, modal fallback) is
+// observable without a Tauri host. Everything else in the barrel is real.
+const schedulerMocks = vi.hoisted(() => ({
+  scheduleWakeup: vi.fn<(args: Record<string, unknown>) => Promise<unknown>>(
+    () => Promise.resolve({}),
+  ),
+  createCronRoutine: vi.fn<(args: Record<string, unknown>) => Promise<unknown>>(
+    () => Promise.resolve({}),
+  ),
+}));
+vi.mock("../../services/tauri", async (importActual) => ({
+  ...(await importActual<typeof import("../../services/tauri")>()),
+  scheduleWakeup: schedulerMocks.scheduleWakeup,
+  createCronRoutine: schedulerMocks.createCronRoutine,
+}));
 import {
   CONFIG_SECTIONS,
   NATIVE_HANDLERS,
@@ -19,7 +36,6 @@ import {
 function makeCtx(overrides: Partial<NativeCommandContext> = {}): NativeCommandContext {
   return {
     repoId: "repo-1",
-    usageInsightsEnabled: true,
     openPluginSettings: vi.fn<(intent: Partial<PluginSettingsIntent>) => void>(),
     repository: { name: "claudette", path: "/tmp/repos/claudette" },
     workspace: { branch: "feat/review-cmds", worktreePath: "/tmp/wt/review-cmds" },
@@ -29,9 +45,18 @@ function makeCtx(overrides: Partial<NativeCommandContext> = {}): NativeCommandCo
     addLocalMessage: vi.fn<(text: string) => void>(),
     startClaudeAuthLogin: vi.fn(async () => {}),
     startCodexLogin: vi.fn(async () => {}),
+    startAntigravityLogin: vi.fn(async () => {}),
     openUsageSettingsExternal: vi.fn<() => void>(),
+    openUsagePanel: vi.fn<() => void>(),
     openReleaseNotes: vi.fn<() => void>(),
     workspaceId: "ws-1",
+    sessionId: "sess-1",
+    openScheduler: vi.fn<(prefill?: {
+      sessionId?: string;
+      prompt?: string;
+      fireAt?: string;
+      cronExpr?: string;
+    }) => void>(),
     agentStatus: "Idle",
     selectedModel: "opus",
     selectedModelProvider: "anthropic",
@@ -527,9 +552,10 @@ describe("config native handler", () => {
     expect(resolveNativeHandler("CONFIGURE")?.name).toBe("config");
   });
 
-  it("routes each valid section to openSettings with that section", async () => {
+  it("routes each valid settings section to openSettings with that section", async () => {
     const handler = resolveNativeHandler("config")!;
     for (const section of CONFIG_SECTIONS) {
+      if (section === "usage") continue;
       const ctx = makeCtx();
       const result = await handler.execute(ctx, section);
       expect(result).toEqual({ kind: "handled", canonicalName: "config" });
@@ -538,11 +564,13 @@ describe("config native handler", () => {
     }
   });
 
-  it("redirects /config usage to experimental when Usage Insights is disabled", async () => {
-    const ctx = makeCtx({ usageInsightsEnabled: false });
+  it("opens the Usage panel for /config usage instead of a settings section", async () => {
+    const ctx = makeCtx();
     const handler = resolveNativeHandler("config")!;
-    await handler.execute(ctx, "usage");
-    expect(ctx.openSettings).toHaveBeenCalledWith("experimental");
+    const result = await handler.execute(ctx, "usage");
+    expect(result).toEqual({ kind: "handled", canonicalName: "config" });
+    expect(ctx.openUsagePanel).toHaveBeenCalledTimes(1);
+    expect(ctx.openSettings).not.toHaveBeenCalled();
   });
 
   it("is case-insensitive for section names", async () => {
@@ -569,20 +597,14 @@ describe("config native handler", () => {
 });
 
 describe("usage native handler", () => {
-  it("resolves /usage and opens the usage settings section when the gate is on", async () => {
+  it("resolves /usage and opens the Usage panel", async () => {
     const ctx = makeCtx();
     const handler = resolveNativeHandler("usage")!;
     const result = await handler.execute(ctx, "");
     expect(result).toEqual({ kind: "handled", canonicalName: "usage" });
-    expect(ctx.openSettings).toHaveBeenCalledWith("usage");
+    expect(ctx.openUsagePanel).toHaveBeenCalledTimes(1);
+    expect(ctx.openSettings).not.toHaveBeenCalled();
     expect(ctx.openUsageSettingsExternal).not.toHaveBeenCalled();
-  });
-
-  it("routes /usage to Experimental when Usage Insights is disabled", async () => {
-    const ctx = makeCtx({ usageInsightsEnabled: false });
-    const handler = resolveNativeHandler("usage")!;
-    await handler.execute(ctx, "");
-    expect(ctx.openSettings).toHaveBeenCalledWith("experimental");
   });
 });
 
@@ -631,6 +653,19 @@ describe("login native handler", () => {
     expect(ctx.startClaudeAuthLogin).not.toHaveBeenCalled();
   });
 
+  it("starts the Antigravity sign-in flow for Antigravity models", async () => {
+    const ctx = makeCtx({ selectedModelProvider: "antigravity" });
+    const handler = resolveNativeHandler("login")!;
+    const result = await handler.execute(ctx, "");
+    expect(result).toEqual({ kind: "handled", canonicalName: "login" });
+    expect(ctx.startAntigravityLogin).toHaveBeenCalledTimes(1);
+    expect(ctx.startCodexLogin).not.toHaveBeenCalled();
+    expect(ctx.startClaudeAuthLogin).not.toHaveBeenCalled();
+    expect(ctx.addLocalMessage).toHaveBeenCalledWith(
+      "Antigravity sign-in opened. Complete the browser flow, then retry the turn.",
+    );
+  });
+
   it("surfaces login start failures as local messages", async () => {
     const ctx = makeCtx({
       startClaudeAuthLogin: vi.fn(async () => {
@@ -647,21 +682,14 @@ describe("login native handler", () => {
 });
 
 describe("extra-usage native handler", () => {
-  it("reuses both the in-app and external usage paths when the gate is on", async () => {
+  it("opens the Usage panel and the claude.ai usage page", async () => {
     const ctx = makeCtx();
     const handler = resolveNativeHandler("extra-usage")!;
     const result = await handler.execute(ctx, "");
     expect(result).toEqual({ kind: "handled", canonicalName: "extra-usage" });
-    expect(ctx.openSettings).toHaveBeenCalledWith("usage");
+    expect(ctx.openUsagePanel).toHaveBeenCalledTimes(1);
     expect(ctx.openUsageSettingsExternal).toHaveBeenCalledTimes(1);
-  });
-
-  it("routes /extra-usage to Experimental and does NOT launch claude.ai when gated off", async () => {
-    const ctx = makeCtx({ usageInsightsEnabled: false });
-    const handler = resolveNativeHandler("extra-usage")!;
-    await handler.execute(ctx, "");
-    expect(ctx.openSettings).toHaveBeenCalledWith("experimental");
-    expect(ctx.openUsageSettingsExternal).not.toHaveBeenCalled();
+    expect(ctx.openSettings).not.toHaveBeenCalled();
   });
 });
 
@@ -1529,5 +1557,154 @@ describe("repo-bootstrap picker filtering", () => {
   it("/help and /init expose no aliases", () => {
     expect(NATIVE_HANDLERS.find((h) => h.name === "help")!.aliases).toEqual([]);
     expect(NATIVE_HANDLERS.find((h) => h.name === "init")!.aliases).toEqual([]);
+  });
+});
+
+describe("/loop handler", () => {
+  beforeEach(() => {
+    schedulerMocks.createCronRoutine.mockClear();
+    schedulerMocks.scheduleWakeup.mockClear();
+  });
+
+  const loop = () => NATIVE_HANDLERS.find((h) => h.name === "loop")!;
+
+  it.each([
+    ["5m run the tests", "*/5 * * * *"],
+    ["1m ping", "*/1 * * * *"],
+    ["30m ping", "*/30 * * * *"],
+    ["1h ping", "0 * * * *"],
+    ["2h ping", "0 */2 * * *"],
+    ["12h ping", "0 */12 * * *"],
+    ["1d ping", "0 0 * * *"],
+  ])("translates %s to a cron routine (%s)", async (args, cron) => {
+    const ctx = makeCtx();
+    const res = await loop().execute(ctx, args);
+    expect(res.kind).toBe("handled");
+    expect(schedulerMocks.createCronRoutine).toHaveBeenCalledTimes(1);
+    expect(schedulerMocks.createCronRoutine).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionId: "sess-1",
+        cronExpr: cron,
+        recurring: true,
+      }),
+    );
+  });
+
+  it.each(["30s do it", "7m do it", "5h do it", "2d do it"])(
+    "opens the dialog in cron mode for non-cron interval %s",
+    async (args) => {
+      const ctx = makeCtx();
+      const res = await loop().execute(ctx, args);
+      expect(res.kind).toBe("handled");
+      expect(schedulerMocks.createCronRoutine).not.toHaveBeenCalled();
+      expect(ctx.openScheduler).toHaveBeenCalledWith(
+        expect.objectContaining({ mode: "cron" }),
+      );
+    },
+  );
+
+  it("requires an active session", async () => {
+    const ctx = makeCtx({ sessionId: null });
+    await loop().execute(ctx, "5m do it");
+    expect(schedulerMocks.createCronRoutine).not.toHaveBeenCalled();
+    expect(ctx.addLocalMessage).toHaveBeenCalled();
+  });
+});
+
+describe("/schedule handler", () => {
+  beforeEach(() => {
+    schedulerMocks.scheduleWakeup.mockClear();
+    schedulerMocks.createCronRoutine.mockClear();
+  });
+
+  const schedule = () => NATIVE_HANDLERS.find((h) => h.name === "schedule")!;
+
+  it("opens the create dialog with no args", async () => {
+    const ctx = makeCtx();
+    await schedule().execute(ctx, "");
+    expect(schedulerMocks.scheduleWakeup).not.toHaveBeenCalled();
+    expect(ctx.openScheduler).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: "sess-1", mode: "wakeup" }),
+    );
+  });
+
+  it("fires a wakeup inline for a leading ISO timestamp + prompt", async () => {
+    const ctx = makeCtx();
+    await schedule().execute(ctx, "2026-06-01T09:00 cut the release");
+    expect(schedulerMocks.scheduleWakeup).toHaveBeenCalledTimes(1);
+    const arg = schedulerMocks.scheduleWakeup.mock.calls[0][0] as {
+      fireAt: string;
+      prompt: string;
+    };
+    expect(arg.prompt).toBe("cut the release");
+    // Parsed in LOCAL time, not UTC midnight.
+    const d = new Date(arg.fireAt);
+    expect(d.getFullYear()).toBe(2026);
+    expect(d.getMonth()).toBe(5); // June
+    expect(d.getDate()).toBe(1);
+    expect(d.getHours()).toBe(9);
+    expect(d.getMinutes()).toBe(0);
+  });
+
+  it("accepts a space-separated date and time as two tokens without leaking the time into the prompt", async () => {
+    const ctx = makeCtx();
+    await schedule().execute(ctx, "2026-06-01 09:30 cut the release");
+    expect(schedulerMocks.scheduleWakeup).toHaveBeenCalledTimes(1);
+    const arg = schedulerMocks.scheduleWakeup.mock.calls[0][0] as {
+      fireAt: string;
+      prompt: string;
+    };
+    expect(arg.prompt).toBe("cut the release");
+    const d = new Date(arg.fireAt);
+    expect(d.getHours()).toBe(9);
+    expect(d.getMinutes()).toBe(30);
+  });
+
+  it("treats a bare date as local midnight", async () => {
+    const ctx = makeCtx();
+    await schedule().execute(ctx, "2026-06-01 do the thing");
+    expect(schedulerMocks.scheduleWakeup).toHaveBeenCalledTimes(1);
+    const arg = schedulerMocks.scheduleWakeup.mock.calls[0][0] as {
+      fireAt: string;
+    };
+    const d = new Date(arg.fireAt);
+    expect(d.getDate()).toBe(1);
+    expect(d.getHours()).toBe(0);
+  });
+
+  it("opens the dialog (prefilled time) when a timestamp has no prompt", async () => {
+    const ctx = makeCtx();
+    await schedule().execute(ctx, "2026-06-01T09:00");
+    expect(schedulerMocks.scheduleWakeup).not.toHaveBeenCalled();
+    expect(ctx.openScheduler).toHaveBeenCalledWith(
+      expect.objectContaining({ mode: "wakeup", fireAt: expect.any(String) }),
+    );
+  });
+
+  it("treats a non-timestamp arg as the whole prompt", async () => {
+    const ctx = makeCtx();
+    await schedule().execute(ctx, "write the weekly status update");
+    expect(schedulerMocks.scheduleWakeup).not.toHaveBeenCalled();
+    expect(ctx.openScheduler).toHaveBeenCalledWith(
+      expect.objectContaining({ prompt: "write the weekly status update" }),
+    );
+  });
+});
+
+describe("/add-dir and /status additional dirs", () => {
+  it("registers add-dir in NATIVE_HANDLERS", () => {
+    const handler = resolveNativeHandler("add-dir");
+    expect(handler).not.toBeNull();
+    expect(handler?.name).toBe("add-dir");
+    expect(handler?.kind).toBe("local_action");
+  });
+
+  it("includes additionalDirs in /status output when present", () => {
+    const status = resolveNativeHandler("status")!;
+    const ctx = makeCtx({ additionalDirs: ["/tmp/shared-a", "/tmp/shared-b"] });
+    status.execute(ctx, "");
+    expect(ctx.addLocalMessage).toHaveBeenCalledWith(
+      expect.stringContaining("/tmp/shared-a, /tmp/shared-b"),
+    );
   });
 });

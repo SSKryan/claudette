@@ -1,12 +1,14 @@
 import type { StateCreator } from "zustand";
 import {
   fileDialogCapability,
-  getAnalyticsMetrics,
-  getDashboardMetrics,
   getWorkspaceMetricsBatch,
 } from "../../services/tauri";
 import type { SlashCommand } from "../../services/tauri";
-import type { ClaudeCodeUsage, UsageSnapshot } from "../../types/usage";
+import type {
+  AccountUsageProvider,
+  ClaudeCodeUsage,
+  UsageSnapshot,
+} from "../../types/usage";
 import type {
   AnalyticsMetrics,
   DashboardMetrics,
@@ -15,12 +17,18 @@ import type {
 import type { AppState } from "../useAppStore";
 
 export interface SystemSlice {
-  // Claude Code Usage (legacy Anthropic OAuth poller — global per-account
-  // payload from `get_claude_code_usage`). Kept for the existing
-  // `useUsageInsightsPoller` so the settings page can keep surfacing the
-  // raw API shape even when the indicator is rendering a `UsageSnapshot`.
+  // Claude Code subscription usage (global per-account payload from
+  // `get_claude_code_usage`). Read by the Usage panel's Claude card, which
+  // needs the raw API shape (plan tier, extra usage).
   claudeCodeUsage: ClaudeCodeUsage | null;
   setClaudeCodeUsage: (usage: ClaudeCodeUsage | null) => void;
+
+  /** Last account-level reading per CLI-backed provider (Codex,
+   *  Antigravity), written whenever the Usage panel or the dashboard's
+   *  usage card reads one. `null` means the provider had nothing to
+   *  report. The sidebar footer meter reads this and never fetches. */
+  accountUsage: Partial<Record<AccountUsageProvider, UsageSnapshot | null>>;
+  setAccountUsage: (provider: AccountUsageProvider, snapshot: UsageSnapshot | null) => void;
 
   /** Per-session unified snapshots keyed by `chatSessionId`. Populated by
    *  `useSessionUsagePoller`. Drives the new multi-provider indicator +
@@ -38,8 +46,6 @@ export interface SystemSlice {
   setDashboardMetrics: (metrics: DashboardMetrics | null) => void;
   setAnalyticsMetrics: (metrics: AnalyticsMetrics | null) => void;
   setWorkspaceMetrics: (metrics: Record<string, WorkspaceMetrics>) => void;
-  fetchDashboardMetrics: () => Promise<void>;
-  fetchAnalyticsMetrics: () => Promise<void>;
   fetchWorkspaceMetricsBatch: (ids: string[]) => Promise<void>;
 
   // Updater
@@ -86,6 +92,10 @@ export const createSystemSlice: StateCreator<
   claudeCodeUsage: null,
   setClaudeCodeUsage: (usage) => set({ claudeCodeUsage: usage }),
 
+  accountUsage: {},
+  setAccountUsage: (provider, snapshot) =>
+    set((state) => ({ accountUsage: { ...state.accountUsage, [provider]: snapshot } })),
+
   sessionUsage: {},
   setSessionUsage: (chatSessionId, snapshot) =>
     set((state) => ({
@@ -108,22 +118,6 @@ export const createSystemSlice: StateCreator<
   setAnalyticsMetrics: (metrics) =>
     set({ analyticsMetrics: metrics, metricsError: null }),
   setWorkspaceMetrics: (metrics) => set({ workspaceMetrics: metrics }),
-  fetchDashboardMetrics: async () => {
-    try {
-      const metrics = await getDashboardMetrics();
-      set({ dashboardMetrics: metrics, metricsError: null });
-    } catch (e) {
-      set({ metricsError: String(e) });
-    }
-  },
-  fetchAnalyticsMetrics: async () => {
-    try {
-      const metrics = await getAnalyticsMetrics();
-      set({ analyticsMetrics: metrics, metricsError: null });
-    } catch (e) {
-      set({ metricsError: String(e) });
-    }
-  },
   fetchWorkspaceMetricsBatch: async (ids) => {
     if (ids.length === 0) {
       set({ workspaceMetrics: {}, metricsError: null });

@@ -62,6 +62,18 @@ pub struct CompactMetadata {
     pub duration_ms: u64,
 }
 
+/// One `result.modelUsage` entry. The CLI reports the window per model,
+/// including models only a subagent used.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ModelUsageEntry {
+    #[serde(
+        default,
+        rename = "contextWindow",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub context_window: Option<u64>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct TaskUsage {
     #[serde(default)]
@@ -239,7 +251,16 @@ pub enum StreamEvent {
     Stream { event: InnerStreamEvent },
 
     #[serde(rename = "assistant")]
-    Assistant { message: AssistantMessage },
+    Assistant {
+        message: AssistantMessage,
+        /// Top-level `parent_tool_use_id` on Claude Code stream-json
+        /// messages: the `Agent`/`Task` tool_use id when the message was
+        /// produced inside a sub-agent, `null` for the main session. Other
+        /// harnesses never set it. Skipped when `None` so the re-emitted
+        /// Tauri payload is unchanged for main-session messages.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_tool_use_id: Option<String>,
+    },
 
     #[serde(rename = "result")]
     Result {
@@ -252,6 +273,21 @@ pub enum StreamEvent {
         duration_ms: Option<i64>,
         #[serde(default)]
         usage: Option<TokenUsage>,
+        /// Per-model totals for the turn, keyed by model id. Only the
+        /// context window is kept: it sizes a subagent's context meter.
+        #[serde(
+            default,
+            rename = "modelUsage",
+            skip_serializing_if = "Option::is_none"
+        )]
+        model_usage: Option<std::collections::BTreeMap<String, ModelUsageEntry>>,
+        /// Claude Code's flag for a failed turn. A usage- or context-limit
+        /// failure arrives as `subtype: "success"` with `is_error: true`, so
+        /// the subtype alone cannot tell it apart from a real answer. Other
+        /// harnesses report failure through `subtype` and leave this `None`.
+        /// Skipped when `None` so their re-emitted payload is unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        is_error: Option<bool>,
     },
 
     #[serde(rename = "user")]
@@ -272,6 +308,10 @@ pub enum StreamEvent {
         /// for this one field.
         #[serde(default, rename = "isSynthetic")]
         is_synthetic: bool,
+        /// Same as on [`StreamEvent::Assistant`]: set when this user event
+        /// (typically a tool result) belongs to a sub-agent's transcript.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_tool_use_id: Option<String>,
     },
 
     /// A permission-prompt control request sent by the CLI when
@@ -295,6 +335,23 @@ pub enum StreamEvent {
 }
 
 impl StreamEvent {
+    /// True when Claude Code produced this message inside a sub-agent
+    /// (`Agent`/`Task` tool) rather than the main session, i.e. it carries
+    /// a non-empty top-level `parent_tool_use_id`. Partial `stream_event`
+    /// lines are main-session only, so they never count.
+    pub fn is_subagent_message(&self) -> bool {
+        let parent = match self {
+            StreamEvent::Assistant {
+                parent_tool_use_id, ..
+            }
+            | StreamEvent::User {
+                parent_tool_use_id, ..
+            } => parent_tool_use_id.as_deref(),
+            _ => None,
+        };
+        parent.is_some_and(|id| !id.is_empty())
+    }
+
     /// Construct a `command_line` System event carrying the redacted
     /// invocation string. Centralizes the 13-field initialization so call
     /// sites in `process.rs` and `session.rs` don't duplicate it.
@@ -425,6 +482,62 @@ pub enum StartContentBlock {
     #[serde(rename = "thinking")]
     Thinking {},
 
+    /// A server-side tool call (run by the API, not the CLI), such as the
+    /// `advisor`. Kept apart from [`StartContentBlock::ToolUse`] on purpose:
+    /// its result arrives as an assistant content block, never as a `user`
+    /// `tool_result`, so the trackers that key on `ToolUse` must not see it.
+    #[serde(rename = "server_tool_use")]
+    ServerToolUse {
+        id: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input: Option<serde_json::Value>,
+    },
+
+    /// The advisor's answer to a [`StartContentBlock::ServerToolUse`]. It
+    /// arrives whole in `content_block_start`, with no deltas.
+    #[serde(rename = "advisor_tool_result")]
+    AdvisorToolResult {
+        tool_use_id: String,
+        #[serde(default)]
+        content: AdvisorResultContent,
+    },
+
+    #[serde(other)]
+    Unknown,
+}
+
+/// Payload of an `advisor_tool_result` block. What comes back depends on
+/// the advisor model: plaintext advice, encrypted advice (current models),
+/// or an error.
+///
+/// The encrypted payload is deliberately not captured: nothing can read
+/// it, and dropping it keeps a large opaque blob off the Tauri event bus
+/// and the remote transport.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum AdvisorResultContent {
+    #[serde(rename = "advisor_result")]
+    Result {
+        #[serde(default)]
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_reason: Option<String>,
+    },
+
+    #[serde(rename = "advisor_redacted_result")]
+    Redacted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_reason: Option<String>,
+    },
+
+    #[serde(rename = "advisor_tool_result_error")]
+    Error {
+        #[serde(default)]
+        error_code: String,
+    },
+
+    #[default]
     #[serde(other)]
     Unknown,
 }
@@ -481,6 +594,11 @@ pub enum UserContentBlock {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssistantMessage {
     pub content: Vec<ContentBlock>,
+    /// The concrete model id that produced the message
+    /// (`claude-haiku-5-5`). Kept so a subagent's chip can show the model it
+    /// actually ran on; skipped when absent so other payloads are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -494,6 +612,18 @@ pub enum ContentBlock {
 
     #[serde(rename = "tool_use")]
     ToolUse { id: String, name: String },
+
+    /// See [`StartContentBlock::ServerToolUse`].
+    #[serde(rename = "server_tool_use")]
+    ServerToolUse { id: String, name: String },
+
+    /// See [`StartContentBlock::AdvisorToolResult`].
+    #[serde(rename = "advisor_tool_result")]
+    AdvisorToolResult {
+        tool_use_id: String,
+        #[serde(default)]
+        content: AdvisorResultContent,
+    },
 
     #[serde(other)]
     Unknown,
@@ -520,6 +650,35 @@ pub fn parse_stream_line(line: &str) -> Result<StreamEvent, serde_json::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subagent_message_model_and_result_context_windows_survive_a_round_trip() {
+        let line = r#"{"type":"assistant","parent_tool_use_id":"toolu_1","message":{"model":"claude-haiku-5-5","content":[{"type":"text","text":"hi"}]}}"#;
+        let event = parse_stream_line(line).unwrap();
+        let StreamEvent::Assistant { message, .. } = &event else {
+            panic!("expected assistant")
+        };
+        assert_eq!(message.model.as_deref(), Some("claude-haiku-5-5"));
+        assert!(
+            serde_json::to_string(&event)
+                .unwrap()
+                .contains("\"model\":\"claude-haiku-5-5\"")
+        );
+
+        let line = r#"{"type":"result","subtype":"success","modelUsage":{"claude-haiku-5-5":{"inputTokens":4,"contextWindow":200000}}}"#;
+        let StreamEvent::Result { model_usage, .. } = parse_stream_line(line).unwrap() else {
+            panic!("expected result")
+        };
+        assert_eq!(
+            model_usage.unwrap()["claude-haiku-5-5"].context_window,
+            Some(200_000)
+        );
+
+        // Main-session messages without a model serialize as before.
+        let line = r#"{"type":"assistant","message":{"content":[]}}"#;
+        let out = serde_json::to_string(&parse_stream_line(line).unwrap()).unwrap();
+        assert!(!out.contains("model"));
+    }
 
     #[test]
     fn test_parse_system_init() {
@@ -706,6 +865,106 @@ mod tests {
         }
     }
 
+    fn start_block(line: &str) -> StartContentBlock {
+        match parse_stream_line(line).unwrap() {
+            StreamEvent::Stream {
+                event:
+                    InnerStreamEvent::ContentBlockStart {
+                        content_block: Some(block),
+                        ..
+                    },
+            } => block,
+            other => panic!("Expected ContentBlockStart, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_parse_content_block_start_server_tool_use_advisor() {
+        let line = r#"{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"server_tool_use","id":"srvtoolu_01","name":"advisor","input":{}}}}"#;
+        match start_block(line) {
+            StartContentBlock::ServerToolUse { id, name, .. } => {
+                assert_eq!(id, "srvtoolu_01");
+                assert_eq!(name, "advisor");
+            }
+            other => panic!("Expected ServerToolUse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_parse_advisor_tool_result_redacted_drops_ciphertext() {
+        let line = r#"{"type":"stream_event","event":{"type":"content_block_start","index":2,"content_block":{"type":"advisor_tool_result","tool_use_id":"srvtoolu_01","content":{"type":"advisor_redacted_result","encrypted_content":"EscXCjYIFhgC"}}}}"#;
+        let block = start_block(line);
+        match &block {
+            StartContentBlock::AdvisorToolResult {
+                tool_use_id,
+                content,
+            } => {
+                assert_eq!(tool_use_id, "srvtoolu_01");
+                assert_eq!(
+                    *content,
+                    AdvisorResultContent::Redacted { stop_reason: None }
+                );
+            }
+            other => panic!("Expected AdvisorToolResult, got {other:?}"),
+        }
+        // Re-serialized for the webview: the encrypted blob must not ride along.
+        let json = serde_json::to_string(&block).unwrap();
+        assert!(!json.contains("EscXCjYIFhgC"), "{json}");
+        assert!(
+            json.contains(r#""type":"advisor_redacted_result""#),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn test_parse_advisor_tool_result_plaintext_and_error() {
+        let text = r#"{"type":"stream_event","event":{"type":"content_block_start","index":2,"content_block":{"type":"advisor_tool_result","tool_use_id":"a","content":{"type":"advisor_result","text":"Check the parser first.","stop_reason":"end_turn"}}}}"#;
+        assert!(matches!(
+            start_block(text),
+            StartContentBlock::AdvisorToolResult {
+                content: AdvisorResultContent::Result { ref text, .. },
+                ..
+            } if text == "Check the parser first."
+        ));
+
+        let err = r#"{"type":"stream_event","event":{"type":"content_block_start","index":2,"content_block":{"type":"advisor_tool_result","tool_use_id":"a","content":{"type":"advisor_tool_result_error","error_code":"max_uses_exceeded"}}}}"#;
+        assert!(matches!(
+            start_block(err),
+            StartContentBlock::AdvisorToolResult {
+                content: AdvisorResultContent::Error { ref error_code },
+                ..
+            } if error_code == "max_uses_exceeded"
+        ));
+
+        // A payload type we don't know yet still parses the block.
+        let future = r#"{"type":"stream_event","event":{"type":"content_block_start","index":2,"content_block":{"type":"advisor_tool_result","tool_use_id":"a","content":{"type":"advisor_something_new"}}}}"#;
+        assert!(matches!(
+            start_block(future),
+            StartContentBlock::AdvisorToolResult {
+                content: AdvisorResultContent::Unknown,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_parse_assistant_message_with_advisor_blocks() {
+        let line = r#"{"type":"assistant","message":{"content":[{"type":"server_tool_use","id":"srvtoolu_01","name":"advisor","input":{}},{"type":"advisor_tool_result","tool_use_id":"srvtoolu_01","content":{"type":"advisor_redacted_result","encrypted_content":"xyz"}}]}}"#;
+        match parse_stream_line(line).unwrap() {
+            StreamEvent::Assistant { message, .. } => {
+                assert!(matches!(
+                    &message.content[0],
+                    ContentBlock::ServerToolUse { id, name } if id == "srvtoolu_01" && name == "advisor"
+                ));
+                assert!(matches!(
+                    &message.content[1],
+                    ContentBlock::AdvisorToolResult { tool_use_id, .. } if tool_use_id == "srvtoolu_01"
+                ));
+            }
+            other => panic!("Expected Assistant, got {other:?}"),
+        }
+    }
+
     #[test]
     fn test_parse_content_block_delta_thinking() {
         let line = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Let me analyze this..."}}}"#;
@@ -733,7 +992,7 @@ mod tests {
             r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Hello world"}]}}"#;
         let event = parse_stream_line(line).unwrap();
         match event {
-            StreamEvent::Assistant { message } => {
+            StreamEvent::Assistant { message, .. } => {
                 assert_eq!(message.content.len(), 1);
                 match &message.content[0] {
                     ContentBlock::Text { text } => assert_eq!(text, "Hello world"),
@@ -749,7 +1008,7 @@ mod tests {
         let line = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Let me check"},{"type":"tool_use","id":"tu_01","name":"Read"}]}}"#;
         let event = parse_stream_line(line).unwrap();
         match event {
-            StreamEvent::Assistant { message } => {
+            StreamEvent::Assistant { message, .. } => {
                 assert_eq!(message.content.len(), 2);
                 match &message.content[0] {
                     ContentBlock::Text { text } => assert_eq!(text, "Let me check"),
@@ -765,6 +1024,50 @@ mod tests {
             }
             _ => panic!("Expected Assistant event"),
         }
+    }
+
+    #[test]
+    fn test_parse_subagent_assistant_message_keeps_parent_tool_use_id() {
+        let line = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Sub-agent report"}]},"parent_tool_use_id":"toolu_x","session_id":"s"}"#;
+        let event = parse_stream_line(line).unwrap();
+        match &event {
+            StreamEvent::Assistant {
+                parent_tool_use_id, ..
+            } => assert_eq!(parent_tool_use_id.as_deref(), Some("toolu_x")),
+            _ => panic!("Expected Assistant event"),
+        }
+        assert!(event.is_subagent_message());
+    }
+
+    #[test]
+    fn test_main_session_messages_are_not_subagent_messages() {
+        for line in [
+            r#"{"type":"assistant","message":{"content":[]},"parent_tool_use_id":null}"#,
+            r#"{"type":"assistant","message":{"content":[]}}"#,
+            r#"{"type":"assistant","message":{"content":[]},"parent_tool_use_id":""}"#,
+            r#"{"type":"user","message":{"role":"user","content":"hi"},"parent_tool_use_id":null}"#,
+        ] {
+            let event = parse_stream_line(line).unwrap();
+            assert!(!event.is_subagent_message(), "{line}");
+        }
+    }
+
+    #[test]
+    fn test_parse_subagent_user_message_keeps_parent_tool_use_id() {
+        let line = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_inner","content":"ok"}]},"parent_tool_use_id":"toolu_x"}"#;
+        let event = parse_stream_line(line).unwrap();
+        assert!(matches!(
+            &event,
+            StreamEvent::User { parent_tool_use_id: Some(id), .. } if id == "toolu_x"
+        ));
+        assert!(event.is_subagent_message());
+    }
+
+    #[test]
+    fn test_main_session_assistant_serializes_without_parent_tool_use_id() {
+        let event = parse_stream_line(r#"{"type":"assistant","message":{"content":[]}}"#).unwrap();
+        let json = serde_json::to_value(&event).unwrap();
+        assert!(json.get("parent_tool_use_id").is_none());
     }
 
     #[test]
@@ -862,7 +1165,7 @@ mod tests {
         let line = r#"{"type":"assistant","message":{"content":[{"type":"some_new_block"}]}}"#;
         let event = parse_stream_line(line).unwrap();
         match event {
-            StreamEvent::Assistant { message } => {
+            StreamEvent::Assistant { message, .. } => {
                 assert_eq!(message.content.len(), 1);
                 assert!(matches!(message.content[0], ContentBlock::Unknown));
             }
@@ -1405,8 +1708,10 @@ mod compaction_tests {
                 uuid,
                 is_replay,
                 is_synthetic,
+                parent_tool_use_id,
             } => {
                 assert!(!is_synthetic);
+                assert!(parent_tool_use_id.is_none());
                 assert_eq!(uuid.as_deref(), Some("remote-msg-1"));
                 assert!(is_replay);
                 match message.content {

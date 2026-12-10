@@ -1,8 +1,5 @@
 //! Integration tests for the `get_chat_snapshot` RPC handler. Tests call
-//! `snapshot::build` directly — the public `handle_request` entrypoint
-//! takes an `Arc<Writer>` (a real TLS-wrapped WebSocket sink) which can't
-//! be constructed without a live handshake. Same pattern as
-//! `interactive_controls.rs`.
+//! `snapshot::build` directly so they can assert on the typed snapshot.
 //!
 //! These tests pin: the unknown-session error shape, the limit clamp's
 //! boundary behavior, that `pending_controls` round-trips the in-memory
@@ -74,6 +71,7 @@ fn make_workspace(id: &str, repo_id: &str) -> Workspace {
         created_at: String::new(),
         sort_order: 0,
         input_values: None,
+        sleeping: false,
     }
 }
 
@@ -93,6 +91,7 @@ fn make_message(id: &str, workspace_id: &str, session_id: &str, role: ChatRole) 
         output_tokens: None,
         cache_read_tokens: None,
         cache_creation_tokens: None,
+        scheduled_task_id: None,
     }
 }
 
@@ -125,6 +124,7 @@ fn empty_session(workspace_id: &str) -> AgentSessionState {
         persistent_session: None,
         pending_permissions: HashMap::new(),
         pending_message_queue: VecDeque::new(),
+        spawn_signature: String::new(),
     }
 }
 

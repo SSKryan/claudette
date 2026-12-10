@@ -1,4 +1,6 @@
 import { useEffect } from "react";
+import { showTerminalView, toggleTerminalView } from "../components/terminal/terminalTabActions";
+import { selectTerminalViewActive } from "../stores/slices/terminalSlice";
 import { useAppStore } from "../stores/useAppStore";
 import { sendRemoteCommand, stopAgent } from "../services/tauri";
 import { isAgentBusy } from "../utils/agentStatus";
@@ -16,15 +18,11 @@ import {
   executeNewWorkspace,
 } from "../hotkeys/contextActions";
 import type { HotkeyActionId } from "../hotkeys/actions";
-import {
-  computeStatusVisibleWorkspaces,
-  filterSidebarWorkspaces,
-} from "../utils/sidebarJumpTargets";
+import { resolveJumpTarget } from "../components/sidebar/sidebarTree";
 
 export function useKeyboardShortcuts() {
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
   const toggleRightSidebar = useAppStore((s) => s.toggleRightSidebar);
-  const toggleTerminalPanel = useAppStore((s) => s.toggleTerminalPanel);
   const toggleFuzzyFinder = useAppStore((s) => s.toggleFuzzyFinder);
   const toggleCommandPalette = useAppStore((s) => s.toggleCommandPalette);
   const openCommandPaletteFileMode = useAppStore((s) => s.openCommandPaletteFileMode);
@@ -152,42 +150,20 @@ export function useKeyboardShortcuts() {
         const currentState = useAppStore.getState();
         const idx = parseInt(jumpMatch[1], 10) - 1;
 
-        if (currentState.sidebarGroupBy === "status") {
-          // Status mode: Cmd+N jumps to the Nth visible workspace —
-          // computed from exactly the same ordered/filtered list the
-          // sidebar paints (see filterSidebarWorkspaces +
-          // computeStatusVisibleWorkspaces) so the badge number on screen
-          // and the jump target can never disagree.
-          const filtered = filterSidebarWorkspaces(currentState.workspaces, {
-            showArchived: currentState.sidebarShowArchived,
-            repoFilter: currentState.sidebarRepoFilter,
-          });
-          const visible = computeStatusVisibleWorkspaces(
-            filtered,
-            currentState.scmSummary,
-            currentState.statusGroupCollapsed,
-          );
-          const target = visible[idx];
-          if (target) currentState.selectWorkspace(target.id);
-          return;
-        }
-
-        const localRepos = currentState.repositories.filter((r) => !r.remote_connection_id);
-        if (idx < localRepos.length) {
-          const repo = localRepos[idx];
-          const ws = currentState.workspaces.find(
-            (w) => w.repository_id === repo.id && w.status === "Active",
-          );
-          if (ws) {
-            // Backwards-compat path: when the project has at least one
-            // active workspace, Cmd+N still lands directly on it.
-            currentState.selectWorkspace(ws.id);
-          } else {
-            // Otherwise the shortcut now opens the project-scoped view —
-            // previously it was a no-op for empty projects, which made
-            // the shortcut feel broken right after adding a repo.
-            currentState.selectRepository(repo.id);
-          }
+        // Cmd+N follows the rows the sidebar displays (the sidebar's own
+        // filter, grouping and sort, with factories nested under their
+        // leads), so the badge number on screen and the jump target can
+        // never disagree, and workers inside a collapsed factory are skipped.
+        const target = resolveJumpTarget(currentState, idx);
+        if (target?.kind === "workspace") {
+          // Grouped by project, a project with an active workspace still
+          // lands directly on it (backwards-compat).
+          currentState.selectWorkspace(target.id);
+        } else if (target?.kind === "repository") {
+          // Otherwise the shortcut opens the project-scoped view; it used
+          // to be a no-op for empty projects, which felt broken right after
+          // adding a repo.
+          currentState.selectRepository(target.id);
         }
         return;
       }
@@ -209,9 +185,10 @@ export function useKeyboardShortcuts() {
               focusChatPrompt();
             } else {
               const store = useAppStore.getState();
-              if (!store.terminalPanelVisible) {
-                store.toggleTerminalPanel();
-                requestAnimationFrame(() => focusActiveTerminal());
+              if (!selectTerminalViewActive(store) && store.selectedWorkspaceId) {
+                void showTerminalView(store.selectedWorkspaceId).then(() =>
+                  requestAnimationFrame(() => focusActiveTerminal()),
+                );
               } else {
                 focusActiveTerminal();
               }
@@ -253,12 +230,12 @@ export function useKeyboardShortcuts() {
             toggleRightSidebar();
             return;
           case "global.toggle-terminal-panel":
-            toggleTerminalPanel();
-            requestAnimationFrame(() => {
-              const visible = useAppStore.getState().terminalPanelVisible;
-              if (visible) focusActiveTerminal();
-              else focusChatPrompt();
-            });
+            void toggleTerminalView().then(() =>
+              requestAnimationFrame(() => {
+                if (selectTerminalViewActive(useAppStore.getState())) focusActiveTerminal();
+                else focusChatPrompt();
+              }),
+            );
             return;
           case "global.open-settings": {
             const store = useAppStore.getState();
@@ -367,7 +344,6 @@ export function useKeyboardShortcuts() {
   }, [
     toggleSidebar,
     toggleRightSidebar,
-    toggleTerminalPanel,
     toggleFuzzyFinder,
     toggleCommandPalette,
     openCommandPaletteFileMode,
