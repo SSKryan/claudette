@@ -10,7 +10,8 @@ use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 
 use claudette::agent_backend::{
-    AgentBackendConfig, AgentBackendKind, AgentBackendModel, AgentBackendRuntimeHarness,
+    AgentBackendApiProtocol, AgentBackendConfig, AgentBackendKind, AgentBackendModel,
+    AgentBackendRuntimeHarness,
 };
 use claudette::db::Database;
 use claudette::plugin::load_secure_secret;
@@ -23,6 +24,7 @@ use super::codex_gate::{
     codex_backend_hidden_by_gate, default_backends_for_gate, is_codex_gate_backend_id,
     native_codex_enabled,
 };
+use super::gateway_translate::is_claude_code_model_alias;
 
 pub(super) const SETTINGS_KEY: &str = "agent_backends_config";
 pub(super) const SECRET_BUCKET: &str = "agentBackendSecrets";
@@ -126,23 +128,38 @@ pub(super) fn backend_models_signature(backend: &AgentBackendConfig) -> Vec<(Str
     entries
 }
 
+/// Kinds whose manual entries are seeded fallbacks rather than something
+/// the user typed: a successful discovery pass replaces them, because the
+/// picker is supposed to mirror the provider's own list and stale seeds
+/// only confuse it.
+///
+/// `OpenAiApi` is deliberately absent. Its card accepts custom model ids
+/// for OpenAI-compatible endpoints whose `/v1/models` is incomplete, and
+/// those must survive a refresh.
+pub(super) fn discovery_replaces_manual_models(kind: AgentBackendKind) -> bool {
+    matches!(
+        kind,
+        AgentBackendKind::Ollama
+            | AgentBackendKind::CodexSubscription
+            | AgentBackendKind::CodexNative
+            | AgentBackendKind::Antigravity
+    )
+}
+
 pub(super) fn apply_discovered_models(
     backend: &mut AgentBackendConfig,
     discovered: Vec<AgentBackendModel>,
 ) {
-    // Kinds where a successful discovery pass replaces manual entries:
-    // Ollama / cloud OpenAI / Codex auto-detect the server's
-    // own model list and the picker is supposed to mirror that source of
-    // truth — leaving stale manual rows behind confuses the UI.
-    let clears_manual = matches!(
-        backend.kind,
-        AgentBackendKind::Ollama
-            | AgentBackendKind::OpenAiApi
-            | AgentBackendKind::CodexSubscription
-            | AgentBackendKind::CodexNative
-    );
-    if clears_manual && !discovered.is_empty() {
-        backend.manual_models.clear();
+    if !discovered.is_empty() {
+        if discovery_replaces_manual_models(backend.kind) {
+            backend.manual_models.clear();
+        } else if backend.kind == AgentBackendKind::OpenAiApi {
+            // A custom id the endpoint now reports itself is no longer
+            // custom; keeping both would list the model twice.
+            backend
+                .manual_models
+                .retain(|manual| !discovered.iter().any(|found| found.id == manual.id));
+        }
     }
     if !discovered.is_empty()
         && !backend.default_model.as_deref().is_some_and(|model| {
@@ -150,7 +167,14 @@ pub(super) fn apply_discovered_models(
                 || backend.manual_models.iter().any(|m| m.id == model)
         })
     {
-        backend.default_model = discovered.first().map(|model| model.id.clone());
+        // Prefer a model the user left checked: the default also answers
+        // Claude Code's background requests for its own model aliases, so it
+        // should not land on one they deliberately took out of the picker.
+        backend.default_model = discovered
+            .iter()
+            .find(|model| !backend.hidden_models.contains(&model.id))
+            .or_else(|| discovered.first())
+            .map(|model| model.id.clone());
     }
     backend.discovered_models = discovered;
 }
@@ -536,15 +560,14 @@ pub(super) fn select_backend_for_request(
     model: Option<&str>,
     default_backend_id: Option<&str>,
 ) -> Result<AgentBackendConfig, String> {
-    let requested = backend_id
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .unwrap_or("anthropic");
+    let explicit = backend_id.map(str::trim).filter(|id| !id.is_empty());
+    let requested = explicit.unwrap_or("anthropic");
     let requested = backend_request_alias(backends, requested);
     let should_infer = requested == "anthropic" || backend_id.is_none();
     if should_infer
         && let Some(model) = model.map(str::trim).filter(|model| !model.is_empty())
-        && let Some(backend) = infer_backend_for_model(backends, model, default_backend_id)
+        && let Some(backend) =
+            infer_backend_for_model(backends, model, default_backend_id, explicit.is_some())
     {
         return Ok(backend.clone());
     }
@@ -565,11 +588,27 @@ pub(super) fn backend_request_alias(backends: &[AgentBackendConfig], requested: 
     }
 }
 
+/// Guess the backend for a request that named the model but not (really)
+/// the backend: a caller with no backend at all, or the "anthropic" the
+/// frontend falls back to for sessions saved before providers were recorded.
+///
+/// A model Claude Code itself owns (`opus`, `sonnet`, `claude-*`, ...) is
+/// the exception. Other backends can report the very same ids — an
+/// OpenAI-compatible endpoint that proxies Claude lists `claude-fable-5-2` —
+/// and matching on the id alone would silently move a Claude Code session
+/// onto that endpoint. So such a model leaves Anthropic only when the caller
+/// named no backend *and* the user made the other backend their default;
+/// an explicit "anthropic" always means Anthropic.
 fn infer_backend_for_model<'a>(
     backends: &'a [AgentBackendConfig],
     model: &str,
     default_backend_id: Option<&str>,
+    explicit_anthropic: bool,
 ) -> Option<&'a AgentBackendConfig> {
+    let claude_code_model = is_claude_code_model_alias(model);
+    if claude_code_model && explicit_anthropic {
+        return None;
+    }
     let mut candidates = backends.iter().filter(|backend| {
         backend.enabled
             && backend.kind != AgentBackendKind::Anthropic
@@ -582,6 +621,9 @@ fn infer_backend_for_model<'a>(
             .find(|backend| backend.id == default_backend_id)
     {
         return Some(default_match);
+    }
+    if claude_code_model {
+        return None;
     }
     candidates.next()
 }
@@ -599,6 +641,7 @@ pub(super) fn normalize_backend(mut backend: AgentBackendConfig) -> AgentBackend
     if backend.label.trim().is_empty() {
         backend.label = backend.id.clone();
     }
+    super::endpoint_label::apply_automatic_label(&mut backend);
     if backend.context_window_default == 0 {
         backend.context_window_default = 64_000;
     }
@@ -608,10 +651,17 @@ pub(super) fn normalize_backend(mut backend: AgentBackendConfig) -> AgentBackend
             | AgentBackendKind::OpenAiApi
             | AgentBackendKind::CodexSubscription
             | AgentBackendKind::CodexNative
+            | AgentBackendKind::Antigravity
+            | AgentBackendKind::CustomAcp
     );
     if model_discovery_kinds {
         backend.model_discovery = true;
     }
+    if let Some(cmd) = backend.command.as_deref() {
+        let trimmed = cmd.trim();
+        backend.command = (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    backend.args.retain(|arg| !arg.trim().is_empty());
     for model in backend
         .manual_models
         .iter_mut()
@@ -629,10 +679,9 @@ pub(super) fn normalize_backend(mut backend: AgentBackendConfig) -> AgentBackend
 }
 
 fn clear_manual_models_for_discovery_backend(backend: &mut AgentBackendConfig) {
-    if matches!(
-        backend.kind,
-        AgentBackendKind::OpenAiApi | AgentBackendKind::CodexSubscription
-    ) {
+    // Not `OpenAiApi`: its manual entries are user-entered custom model
+    // ids (see `discovery_replaces_manual_models`).
+    if backend.kind == AgentBackendKind::CodexSubscription {
         backend.manual_models.clear();
     }
 }
@@ -652,9 +701,18 @@ pub(super) fn runtime_hash(
     // live agent keeps talking to the old subprocess.
     harness_hash_key(config.effective_harness()).hash(&mut hasher);
     config.base_url.hash(&mut hasher);
+    config.command.hash(&mut hasher);
+    config.args.hash(&mut hasher);
     config.enabled.hash(&mut hasher);
     config.default_model.hash(&mut hasher);
     config.model_discovery.hash(&mut hasher);
+    // Switching an endpoint between the gateway and Anthropic Messages
+    // changes the whole runtime env, so it must force a respawn. Hashed
+    // only when it is not the default, so every existing runtime hash
+    // (and with it every live session) is left untouched.
+    if config.effective_api_protocol() == AgentBackendApiProtocol::AnthropicMessages {
+        "anthropic_messages".hash(&mut hasher);
+    }
     model.hash(&mut hasher);
     secret.unwrap_or("").hash(&mut hasher);
     // Fingerprint the per-model context windows so a fresh discovery that
@@ -689,8 +747,10 @@ pub(super) fn backend_kind_hash_key(kind: AgentBackendKind) -> &'static str {
         AgentBackendKind::OpenAiApi => "openai_api",
         AgentBackendKind::CodexSubscription => "codex_subscription",
         AgentBackendKind::CodexNative => "codex_native",
+        AgentBackendKind::Antigravity => "antigravity",
         AgentBackendKind::CustomAnthropic => "custom_anthropic",
         AgentBackendKind::CustomOpenAi => "custom_openai",
+        AgentBackendKind::CustomAcp => "custom_acp",
     }
 }
 
@@ -698,5 +758,7 @@ fn harness_hash_key(harness: AgentBackendRuntimeHarness) -> &'static str {
     match harness {
         AgentBackendRuntimeHarness::ClaudeCode => "claude_code",
         AgentBackendRuntimeHarness::CodexAppServer => "codex_app_server",
+        AgentBackendRuntimeHarness::AntigravityAcp => "antigravity_acp",
+        AgentBackendRuntimeHarness::Acp => "acp",
     }
 }

@@ -1,9 +1,9 @@
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
 use claudette::agent::history_seeder::build_migration_prelude;
 use claudette::db::Database;
 use claudette::model::{
-    ChatMessage, ChatRole, CompletedTurnData, ConversationCheckpoint, TurnToolActivity,
+    ChatMessage, ChatRole, CompletedTurnData, ConversationCheckpoint, EndReason, TurnToolActivity,
 };
 use claudette::{agent, git, snapshot};
 
@@ -27,6 +27,7 @@ pub async fn rollback_to_checkpoint(
     session_id: String,
     checkpoint_id: String,
     restore_files: bool,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<ChatMessage>, String> {
     let db = Database::open(&state.db_path).map_err(|e| e.to_string())?;
@@ -104,6 +105,10 @@ pub async fn rollback_to_checkpoint(
     // session so sibling tabs are untouched.
     db.delete_session_messages_after(&chat_session_id, &checkpoint.message_id)
         .map_err(|e| e.to_string())?;
+    let _ = app.emit(
+        "subagent-runs-invalidated",
+        serde_json::json!({"session_id":chat_session_id}),
+    );
     db.delete_session_checkpoints_after(&chat_session_id, checkpoint.turn_index)
         .map_err(|e| e.to_string())?;
 
@@ -155,6 +160,7 @@ pub async fn rollback_to_checkpoint(
                 session_fast_mode: false,
                 session_disable_1m_context: false,
                 session_backend_hash: String::new(),
+                session_additional_dirs: Vec::new(),
                 pending_permissions: Default::default(),
                 running_background_tasks: Default::default(),
                 background_wake_active: false,
@@ -170,9 +176,16 @@ pub async fn rollback_to_checkpoint(
         apply_migration_to_session(session, prelude)
     };
 
-    if let Some((ps, drained)) = snapshot.drained_permissions {
-        deny_drained_permissions(drained, &ps, "Rolled back to an earlier checkpoint.").await;
+    if let Some(drained) = snapshot.drained_permissions {
+        deny_drained_permissions(
+            state.inner(),
+            &chat_session_id,
+            drained,
+            "Rolled back to an earlier checkpoint.",
+        )
+        .await;
     }
+    state.drain_mcp_replies_for_session(&chat_session_id).await;
     if let Some(pid) = snapshot.pid_to_kill {
         let _ = agent::stop_agent(pid).await;
     }
@@ -192,7 +205,7 @@ pub async fn rollback_to_checkpoint(
         snapshot.prior_session_id.clone()
     };
     if !prior_sid_for_cleanup.is_empty() {
-        let _ = db.end_agent_session(&prior_sid_for_cleanup, false);
+        let _ = db.end_agent_session(&prior_sid_for_cleanup, EndReason::RolledBack);
     }
     db.save_chat_session_state(&chat_session_id, &snapshot.new_session_id, 0)
         .map_err(|e| e.to_string())?;
@@ -208,6 +221,7 @@ pub async fn rollback_to_checkpoint(
 pub async fn clear_conversation(
     session_id: String,
     restore_files: bool,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<ChatMessage>, String> {
     let db = Database::open(&state.db_path).map_err(|e| e.to_string())?;
@@ -262,6 +276,10 @@ pub async fn clear_conversation(
     db.delete_chat_messages_for_session(&chat_session_id)
         .map_err(|e| e.to_string())?;
     // Checkpoints cascade via FK, but delete explicitly for clarity.
+    let _ = app.emit(
+        "subagent-runs-invalidated",
+        serde_json::json!({"session_id":chat_session_id}),
+    );
     db.delete_session_checkpoints_after(&chat_session_id, -1)
         .map_err(|e| e.to_string())?;
 
@@ -269,10 +287,11 @@ pub async fn clear_conversation(
     // prior work, so it did not run to completion — record as a failure.
     let ended_sid = {
         let mut agents = state.agents.write().await;
+        crate::commands::chat::send::turn_usage::forget([&chat_session_id]);
         agents.remove(&chat_session_id).map(|s| s.session_id)
     };
     if let Some(sid) = ended_sid.as_deref() {
-        let _ = db.end_agent_session(sid, false);
+        let _ = db.end_agent_session(sid, EndReason::RolledBack);
     }
     db.clear_chat_session_state(&chat_session_id)
         .map_err(|e| e.to_string())?;
@@ -292,7 +311,18 @@ pub async fn save_turn_tool_activities(
     let db = Database::open(&state.db_path).map_err(|e| e.to_string())?;
     db.save_turn_tool_activities(&checkpoint_id, message_count, &activities)
         .map_err(|e| e.to_string())?;
+    // Subagent tokens land after the turn's usage row was written.
+    if carries_subagent_tokens(&activities) {
+        log_usage_refresh(db.refresh_turn_usage_subagent_tokens_for_checkpoint(&checkpoint_id));
+    }
     Ok(())
+}
+
+/// Whether saving `activities` can change the turn's subagent token sum.
+/// A turn with no subagent tokens (most turns) leaves the usage row as it
+/// was written, so the recompute is skipped.
+fn carries_subagent_tokens(activities: &[TurnToolActivity]) -> bool {
+    activities.iter().any(|a| a.agent_total_tokens.is_some())
 }
 
 /// Persist the final workflow progress tree for an activity whose turn has
@@ -347,6 +377,41 @@ pub async fn update_turn_tool_activity_progress(
         }
     }
     Ok(())
+}
+
+/// Persist late-arriving state for a background `Agent` activity (terminal
+/// status, final result, nested tool calls, usage). Session-scoped — see
+/// [`Database::update_turn_agent_activity`]. A zero-row update is normal.
+#[tauri::command]
+pub async fn update_turn_agent_activity(
+    chat_session_id: String,
+    tool_use_id: String,
+    update: claudette::db::AgentActivityUpdate,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let db = Database::open(&state.db_path).map_err(|e| e.to_string())?;
+    db.update_turn_agent_activity(&chat_session_id, &tool_use_id, &update)
+        .map_err(|e| e.to_string())?;
+    if update.agent_total_tokens.is_some() {
+        log_usage_refresh(
+            db.refresh_turn_usage_subagent_tokens_for_agent_activity(
+                &chat_session_id,
+                &tool_use_id,
+            ),
+        );
+    }
+    Ok(())
+}
+
+/// A failed usage refresh must not fail the activity save it follows.
+fn log_usage_refresh<E: std::fmt::Display>(result: Result<usize, E>) {
+    if let Err(e) = result {
+        tracing::warn!(
+            target: "claudette::chat",
+            error = %e,
+            "failed to refresh turn usage subagent tokens"
+        );
+    }
 }
 
 /// Whether a chat session still owns a CLI process that could be running
@@ -547,5 +612,28 @@ mod tests {
             session.and_then(|s| s.active_pid),
             session.and_then(|s| s.persistent_session.as_ref()),
         ));
+    }
+
+    fn activity(tokens: Option<i64>) -> claudette::model::TurnToolActivity {
+        serde_json::from_value(serde_json::json!({
+            "id": "a", "checkpoint_id": "cp", "tool_use_id": "t", "tool_name": "Agent",
+            "input_json": "{}", "result_text": "", "summary": "", "sort_order": 0,
+            "assistant_message_ordinal": 0, "agent_task_id": null,
+            "agent_description": null, "agent_last_tool_name": null,
+            "agent_tool_use_count": null, "agent_status": null,
+            "agent_tool_calls_json": "[]", "agent_total_tokens": tokens,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn only_a_save_with_subagent_tokens_recomputes_the_usage_row() {
+        use super::carries_subagent_tokens;
+        assert!(!carries_subagent_tokens(&[]));
+        assert!(!carries_subagent_tokens(&[activity(None), activity(None)]));
+        assert!(carries_subagent_tokens(&[
+            activity(None),
+            activity(Some(0))
+        ]));
     }
 }

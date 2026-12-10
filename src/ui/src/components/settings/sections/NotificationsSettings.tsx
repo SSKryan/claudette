@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { useAppStore } from "../../../stores/useAppStore";
 import {
   getAppSetting,
   setAppSetting,
@@ -11,6 +12,8 @@ import {
 } from "../../../services/tauri";
 import type { InstalledSoundPack } from "../../../types/soundpacks";
 import { SoundPackBrowser } from "./SoundPackBrowser";
+import { SettingRow, SettingToggle } from "../SettingRow";
+import { defaultBool, defaultOf, isKeyModified } from "../registry";
 import styles from "../Settings.module.css";
 
 const SOUND_EVENTS = [
@@ -76,6 +79,11 @@ export function NotificationsSettings() {
   ]);
   const [volume, setVolume] = useState(100);
   const [muted, setMuted] = useState(false);
+  const [factorySubagentNotifications, setFactorySubagentNotificationsLocal] =
+    useState(false);
+  const setFactorySubagentNotificationsStore = useAppStore(
+    (s) => s.setFactorySubagentNotifications,
+  );
   const [activePack, setActivePack] = useState("");
   const [activePackLoaded, setActivePackLoaded] = useState(false);
   const [installed, setInstalled] = useState<InstalledSoundPack[]>([]);
@@ -116,6 +124,13 @@ export function NotificationsSettings() {
     getAppSetting("cesp_muted")
       .then((val) => setMuted(val === "true"))
       .catch(() => {});
+    getAppSetting("factory_subagent_notifications")
+      .then((val) => {
+        const enabled = val === "true";
+        setFactorySubagentNotificationsLocal(enabled);
+        setFactorySubagentNotificationsStore(enabled);
+      })
+      .catch(() => {});
     getAppSetting("cesp_active_pack")
       .then((val) => {
         if (val) setActivePack(val);
@@ -128,7 +143,7 @@ export function NotificationsSettings() {
         if (val) setNotificationCommand(val);
       })
       .catch(() => {});
-  }, [loadInstalled]);
+  }, [loadInstalled, setFactorySubagentNotificationsStore]);
 
   useEffect(() => {
     if (!activePackLoaded) return;
@@ -190,6 +205,33 @@ export function NotificationsSettings() {
     }
   };
 
+  const handleFactorySubagentToggle = async () => {
+    const next = !factorySubagentNotifications;
+    setFactorySubagentNotificationsLocal(next);
+    setFactorySubagentNotificationsStore(next);
+    try {
+      setError(null);
+      await setAppSetting(
+        "factory_subagent_notifications",
+        next ? "true" : "false",
+      );
+    } catch (e) {
+      setFactorySubagentNotificationsLocal(!next);
+      setFactorySubagentNotificationsStore(!next);
+      setError(String(e));
+    }
+  };
+
+  const handleVolumeReset = async () => {
+    const dflt = Math.round(Number(defaultOf("cesp_volume")) * 100);
+    setVolume(dflt);
+    try {
+      await setAppSetting("cesp_volume", defaultOf("cesp_volume"));
+    } catch {
+      // best-effort, same as the slider commit
+    }
+  };
+
   const handleSoundChange = async (key: string, sound: string) => {
     const prev = sounds[key];
     setSounds((s) => ({ ...s, [key]: sound }));
@@ -240,7 +282,7 @@ export function NotificationsSettings() {
         "claudette/test-workspace",
       );
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Command failed");
+      setError(e instanceof Error ? e.message : t("notifications_command_failed"));
     }
   };
 
@@ -250,17 +292,16 @@ export function NotificationsSettings() {
 
   return (
     <div>
-      <h2 className={styles.sectionTitle}>{t("notifications_title")}</h2>
+      <h2 className={styles.sectionTitle}>{t("nav_notifications_sounds")}</h2>
 
       {/* 1. Sound source */}
-      <div className={styles.settingRow}>
-        <div className={styles.settingInfo}>
-          <div className={styles.settingLabel}>{t("notifications_sound_source")}</div>
-          <div className={styles.settingDescription}>
-            {t("notifications_sound_source_desc")}
-          </div>
-        </div>
-        <div className={styles.settingControl}>
+      <SettingRow
+        id="sound-source"
+        label={t("notifications_sound_source")}
+        description={t("notifications_sound_source_desc")}
+        modified={isKeyModified("sound_source", soundSource)}
+        onReset={() => void handleSoundSourceChange(defaultOf("sound_source") as "system" | "openpeon")}
+      >
           <label className={styles.radioLabel}>
             <input
               type="radio"
@@ -279,8 +320,7 @@ export function NotificationsSettings() {
             />
             {t("notifications_openpeon")}
           </label>
-        </div>
-      </div>
+      </SettingRow>
 
       {/* 2. Mode-specific block */}
       <div
@@ -374,52 +414,70 @@ export function NotificationsSettings() {
       </div>
 
       {/* 3. Volume */}
-      <div className={styles.settingRow}>
-        <div className={styles.settingInfo}>
-          <div className={styles.settingLabel}>{t("notifications_volume")}</div>
-          <div className={styles.settingDescription}>
-            {t("notifications_volume_desc")}
-          </div>
+      <SettingRow
+        id="sound-volume"
+        label={t("notifications_volume")}
+        description={t("notifications_volume_desc")}
+        modified={isKeyModified("cesp_volume", (volume / 100).toFixed(2))}
+        onReset={() => void handleVolumeReset()}
+      >
+        <div className={styles.inlineControl}>
+          <input
+            type="range"
+            className={styles.volumeSlider}
+            min={0}
+            max={100}
+            value={volume}
+            onChange={(e) => handleVolumeChange(Number(e.target.value))}
+            onPointerUp={handleVolumeCommit}
+            onKeyUp={handleVolumeCommit}
+            aria-label={t("notifications_volume_aria")}
+          />
+          <span className={styles.volumeValue}>{volume}%</span>
         </div>
-        <div className={styles.settingControl}>
-          <div className={styles.inlineControl}>
-            <input
-              type="range"
-              className={styles.volumeSlider}
-              min={0}
-              max={100}
-              value={volume}
-              onChange={(e) => handleVolumeChange(Number(e.target.value))}
-              onPointerUp={handleVolumeCommit}
-              onKeyUp={handleVolumeCommit}
-              aria-label={t("notifications_volume_aria")}
-            />
-            <span className={styles.volumeValue}>{volume}%</span>
-          </div>
-        </div>
-      </div>
+      </SettingRow>
 
       {/* 4. Mute all sounds */}
-      <div className={styles.settingRow}>
-        <div className={styles.settingInfo}>
-          <div className={styles.settingLabel}>{t("notifications_mute")}</div>
-          <div className={styles.settingDescription}>
-            {t("notifications_mute_desc")}
-          </div>
-        </div>
-        <div className={styles.settingControl}>
-          <button
-            className={styles.toggle}
-            data-checked={muted}
-            onClick={handleMuteToggle}
-            role="switch"
-            aria-checked={muted}
-            aria-label={t("notifications_mute")}
-          >
-            <span className={styles.toggleKnob} />
-          </button>
-        </div>
-      </div>
+      <SettingRow
+        id="sound-mute"
+        label={t("notifications_mute")}
+        description={t("notifications_mute_desc")}
+        modified={isKeyModified("cesp_muted", String(muted))}
+        onReset={() => {
+          if (muted !== defaultBool("cesp_muted")) void handleMuteToggle();
+        }}
+      >
+        <SettingToggle
+          checked={muted}
+          label={t("notifications_mute")}
+          onChange={() => void handleMuteToggle()}
+        />
+      </SettingRow>
+
+      {/* 4b. Factory subagent notifications */}
+      <SettingRow
+        id="factory-subagent-notifications"
+        label={t("notifications_factory_subagent")}
+        description={t("notifications_factory_subagent_desc")}
+        modified={isKeyModified(
+          "factory_subagent_notifications",
+          String(factorySubagentNotifications),
+        )}
+        onReset={() => {
+          if (
+            factorySubagentNotifications !==
+            defaultBool("factory_subagent_notifications")
+          ) {
+            void handleFactorySubagentToggle();
+          }
+        }}
+      >
+        <SettingToggle
+          checked={factorySubagentNotifications}
+          label={t("notifications_factory_subagent")}
+          onChange={() => void handleFactorySubagentToggle()}
+        />
+      </SettingRow>
 
       {/* 5. Event sounds */}
       <div
@@ -461,7 +519,11 @@ export function NotificationsSettings() {
                 >
                   {availableSounds.map((s) => (
                     <option key={s} value={s}>
-                      {s}
+                      {s === "Default"
+                        ? t("notifications_sound_default")
+                        : s === "None"
+                          ? t("notifications_sound_none")
+                          : s}
                     </option>
                   ))}
                 </select>
@@ -492,37 +554,40 @@ export function NotificationsSettings() {
       {error && <div className={styles.error}>{error}</div>}
 
       {/* 6. Notification command */}
-      <div className={styles.settingRow}>
-        <div className={styles.settingInfo}>
-          <div className={styles.settingLabel}>{t("notifications_command")}</div>
-          <div className={styles.settingDescription}>
-            {t("notifications_command_desc")}
-          </div>
+      <SettingRow
+        id="notification-command"
+        label={t("notifications_command")}
+        description={t("notifications_command_desc")}
+        modified={isKeyModified("notification_command", notificationCommand)}
+        onReset={() => {
+          setNotificationCommand(defaultOf("notification_command"));
+          void setAppSetting("notification_command", defaultOf("notification_command")).catch((e) =>
+            setError(String(e)),
+          );
+        }}
+      >
+        <div className={styles.inlineControl}>
+          <input
+            className={styles.input}
+            value={notificationCommand}
+            onChange={(e) => setNotificationCommand(e.target.value)}
+            onBlur={handleCommandBlur}
+            placeholder={t("notifications_command_placeholder")}
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
+          />
+          <button
+            className={styles.iconBtn}
+            disabled={!notificationCommand.trim()}
+            onClick={handleTestCommand}
+            title={t("notifications_test_command")}
+            aria-label={t("notifications_test_command")}
+          >
+            &#9654;
+          </button>
         </div>
-        <div className={styles.settingControl}>
-          <div className={styles.inlineControl}>
-            <input
-              className={styles.input}
-              value={notificationCommand}
-              onChange={(e) => setNotificationCommand(e.target.value)}
-              onBlur={handleCommandBlur}
-              placeholder={t("notifications_command_placeholder")}
-              autoCorrect="off"
-              autoCapitalize="off"
-              spellCheck={false}
-            />
-            <button
-              className={styles.iconBtn}
-              disabled={!notificationCommand.trim()}
-              onClick={handleTestCommand}
-              title={t("notifications_test_command")}
-              aria-label={t("notifications_test_command")}
-            >
-              &#9654;
-            </button>
-          </div>
-        </div>
-      </div>
+      </SettingRow>
     </div>
   );
 }

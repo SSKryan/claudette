@@ -1,4 +1,5 @@
 import type { StateCreator } from "zustand";
+import type { FactoryProposal } from "../../types/factory";
 import type {
   ChatMessage,
   ChatAttachment,
@@ -28,6 +29,20 @@ export interface ToolActivity {
   agentToolCalls?: AgentToolCall[];
   agentThinkingBlocks?: string[];
   agentResultText?: string | null;
+  /** Subagent usage reported on `task_progress` / `task_notification`. */
+  agentTotalTokens?: number | null;
+  agentDurationMs?: number | null;
+  /** Model id on the subagent's chip: the concrete id its own messages
+   *  reported, else the resolved request. Persisted. */
+  agentModel?: string | null;
+  /** Which rule chose `agentModel` (`input` / `definition` / `parent` /
+   *  `provider`; see `utils/subagentModel.ts`). Persisted. */
+  agentModelSource?: string | null;
+  /** Context window the CLI reported for `agentModel`. Persisted. */
+  agentContextWindow?: number | null;
+  /** When the subagent last emitted anything (task event, message or tool
+   *  call). Live only; replay falls back to its tool calls' timestamps. */
+  agentLastEventAt?: string | null;
   /** Phase/agent tree for a `Workflow` tool activity. Undefined for every
    *  other tool, and also for a workflow whose first progress tick hasn't
    *  landed yet. */
@@ -87,7 +102,7 @@ export interface CompletedTurn {
  * Lives as its own slice (`latestTurnUsage`) rather than being derived from
  * `completedTurns` because `finalizeTurn` early-returns for tool-free turns
  * — so a Q&A turn without tool calls doesn't add a CompletedTurn but should
- * still refresh the ContextMeter for that session. The shape matches the
+ * still refresh the context meter (SegmentedMeter) for that session. The shape matches the
  * `result.usage` block the CLI emits on every turn end.
  */
 export interface TurnUsage {
@@ -116,6 +131,13 @@ export interface ChatSlice {
   chatConclusions: Record<string, AgentConclusion[]>;
   setChatConclusions: (sessionId: string, conclusions: AgentConclusion[]) => void;
   addChatConclusions: (sessionId: string, conclusions: AgentConclusion[]) => void;
+  /** Agent proposals to start a factory (`propose_factory`), keyed by chat
+   *  session id, oldest first. Loaded on session open and kept current by the
+   *  `factory-proposal-created` / `-updated` events. */
+  factoryProposals: Record<string, FactoryProposal[]>;
+  setFactoryProposals: (sessionId: string, proposals: FactoryProposal[]) => void;
+  /** Insert a proposal, or replace the one with the same id (its status changes). */
+  upsertFactoryProposal: (proposal: FactoryProposal) => void;
   streamingContent: Record<string, string>;
   streamingThinking: Record<string, string>;
   pendingTypewriter: Record<string, { messageId: string; text: string } | null>;
@@ -124,7 +146,7 @@ export interface ChatSlice {
   completedTurns: Record<string, CompletedTurn[]>;
   /** Latest `result.usage` values per chat session — kept in sync with every
    *  turn end, including tool-free turns that don't produce a CompletedTurn.
-   *  The ContextMeter reads from here so it reflects the latest turn even
+   *  The context meter (SegmentedMeter) reads from here so it reflects the latest turn even
    *  when the timeline doesn't record one. */
   latestTurnUsage: Record<string, TurnUsage>;
   setLatestTurnUsage: (sessionId: string, usage: TurnUsage) => void;
@@ -308,6 +330,17 @@ export const createChatSlice: StateCreator<AppState, [], [], ChatSlice> = (
           [sessionId]: [...existing, ...fresh],
         },
       };
+    }),
+  factoryProposals: {},
+  setFactoryProposals: (sessionId, proposals) =>
+    set((s) => ({ factoryProposals: { ...s.factoryProposals, [sessionId]: proposals } })),
+  upsertFactoryProposal: (proposal) =>
+    set((s) => {
+      const existing = s.factoryProposals[proposal.chat_session_id] ?? [];
+      const at = existing.findIndex((p) => p.id === proposal.id);
+      const next =
+        at < 0 ? [...existing, proposal] : existing.map((p, i) => (i === at ? proposal : p));
+      return { factoryProposals: { ...s.factoryProposals, [proposal.chat_session_id]: next } };
     }),
   chatPagination: {},
   setChatPagination: (sessionId, state) =>
@@ -527,33 +560,52 @@ export const createChatSlice: StateCreator<AppState, [], [], ChatSlice> = (
     }),
   upsertAgentToolCall: (sessionId, agentId, call) => {
     let matched = false;
+    const applyCall = (activity: ToolActivity): ToolActivity => {
+      if (activity.agentTaskId !== agentId) return activity;
+      matched = true;
+      const calls = activity.agentToolCalls || [];
+      const existing = calls.find((item) => item.toolUseId === call.toolUseId);
+      const nextCalls = existing
+        ? calls.map((item) =>
+            item.toolUseId === call.toolUseId
+              ? { ...item, ...call, startedAt: item.startedAt }
+              : item,
+          )
+        : [...calls, call];
+      return {
+        ...activity,
+        agentToolCalls: nextCalls,
+        agentLastToolName: call.toolName,
+        agentToolUseCount: Math.max(
+          activity.agentToolUseCount ?? 0,
+          nextCalls.length,
+        ),
+      };
+    };
     set((s) => {
       const activities = s.toolActivities[sessionId] || [];
-      const nextActivities = activities.map((activity) => {
-        if (activity.agentTaskId !== agentId) return activity;
-        matched = true;
-        const calls = activity.agentToolCalls || [];
-        const existing = calls.find((item) => item.toolUseId === call.toolUseId);
-        const nextCalls = existing
-          ? calls.map((item) =>
-              item.toolUseId === call.toolUseId
-                ? { ...item, ...call, startedAt: item.startedAt }
-                : item,
-            )
-          : [...calls, call];
+      const nextActivities = activities.map(applyCall);
+      if (matched) {
         return {
-          ...activity,
-          agentToolCalls: nextCalls,
-          agentLastToolName: call.toolName,
-          agentToolUseCount: Math.max(
-            activity.agentToolUseCount ?? 0,
-            nextCalls.length,
-          ),
+          toolActivities: { ...s.toolActivities, [sessionId]: nextActivities },
         };
-      });
-      return matched
-        ? { toolActivities: { ...s.toolActivities, [sessionId]: nextActivities } }
-        : {};
+      }
+      // A background subagent (`run_in_background`) keeps working after the
+      // turn that launched it has finalized, so its activity now lives in
+      // `completedTurns`. Without this fallback its nested calls never land
+      // and pile up in the stream hook's pending buffer forever.
+      const turns = s.completedTurns[sessionId];
+      if (!turns) return {};
+      for (let i = turns.length - 1; i >= 0; i--) {
+        const nextTurnActivities = turns[i].activities.map(applyCall);
+        if (!matched) continue;
+        const nextTurns = [...turns];
+        nextTurns[i] = { ...turns[i], activities: nextTurnActivities };
+        return {
+          completedTurns: { ...s.completedTurns, [sessionId]: nextTurns },
+        };
+      }
+      return {};
     });
     return matched;
   },
@@ -633,6 +685,12 @@ export const createChatSlice: StateCreator<AppState, [], [], ChatSlice> = (
           agentToolCalls: a.agentToolCalls,
           agentThinkingBlocks: a.agentThinkingBlocks,
           agentResultText: a.agentResultText,
+          agentTotalTokens: a.agentTotalTokens,
+          agentDurationMs: a.agentDurationMs,
+          agentModel: a.agentModel,
+          agentModelSource: a.agentModelSource,
+          agentContextWindow: a.agentContextWindow,
+          agentLastEventAt: a.agentLastEventAt,
           workflowProgress: a.workflowProgress,
         })),
         messageCount,

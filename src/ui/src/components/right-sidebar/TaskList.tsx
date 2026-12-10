@@ -1,5 +1,6 @@
 import { memo, useRef, useState, type RefObject } from "react";
-import { ChevronDown, ChevronRight } from "lucide-react";
+import { Icon } from "../ui";
+import { useTranslation } from "react-i18next";
 import type {
   SubagentTaskRun,
   TaskRun,
@@ -8,6 +9,13 @@ import type {
 } from "../../hooks/useTaskTracker";
 import type { WorkspaceTaskHistoryResult } from "../../hooks/useWorkspaceTaskHistory";
 import { useActiveTaskScroll } from "../../hooks/useActiveTaskScroll";
+import { SubagentDetails, SubagentStatus } from "./SubagentDetails";
+import { SubagentPane } from "./SubagentPane";
+import { ChildProcessList } from "./ChildProcessList";
+import { ChildRunList } from "./ChildRunList";
+import { useChildWorkCounts } from "../../hooks/useChildWorkCounts";
+import { AgentProcessesSection } from "./AgentProcessesSection";
+import { agentsTabStatusLine, type AgentProcessRow } from "./agentsPanelModel";
 import { BoundedScrollPane } from "../shared/BoundedScrollPane";
 import styles from "./TaskList.module.css";
 
@@ -69,6 +77,7 @@ function TaskItem({
   task: TrackedTask;
   rowRef?: RefObject<HTMLDivElement | null>;
 }) {
+  const { t } = useTranslation();
   const isCompleted = task.status === "completed";
   const isCancelled = task.status === "cancelled";
 
@@ -78,14 +87,14 @@ function TaskItem({
         className={styles.statusIcon}
         style={{ color: statusColor(task.status) }}
         role="img"
-        aria-label={task.status.replace(/_/g, " ")}
+        aria-label={t(`tasks_status_${task.status}`)}
       >
         {statusIcon(task.status)}
       </span>
       <span
         className={`${styles.description} ${isCompleted || isCancelled ? styles.completedDescription : ""}`}
       >
-        {task.description || `Task #${task.id}`}
+        {task.description || t("tasks_task_n", { id: task.id })}
       </span>
       {task.priority === "high" && (
         <span className={`${styles.priorityBadge} ${styles.priorityHigh}`}>
@@ -94,7 +103,7 @@ function TaskItem({
       )}
       {task.priority === "low" && (
         <span className={`${styles.priorityBadge} ${styles.priorityLow}`}>
-          low
+          {t("tasks_priority_low")}
         </span>
       )}
     </div>
@@ -126,16 +135,20 @@ function TaskRows({
 }
 
 function SubagentSection({ run }: { run: SubagentTaskRun }) {
+  const { t } = useTranslation();
   return (
-    <section className={styles.section} aria-label={`Subagent: ${run.label}`}>
+    <section
+      className={styles.section}
+      aria-label={t("tasks_subagent_aria", { label: run.label })}
+    >
       <div className={styles.sectionHeader}>
         <span className={styles.subagentLabel} title={run.tooltip ?? run.label}>
           {run.label}
         </span>
-        <span className={styles.sectionMeta}>
-          {run.completedCount}/{run.totalCount}
-        </span>
+        {run.agent && <SubagentStatus status={run.agent.status} />}
+        {run.totalCount > 0 && <span className={styles.sectionMeta}>{run.completedCount}/{run.totalCount}</span>}
       </div>
+      {run.agent && <SubagentDetails agent={run.agent} />}
       <TaskRows tasks={run.tasks} />
     </section>
   );
@@ -150,6 +163,7 @@ function RunSummary({
   expanded: boolean;
   onToggle: () => void;
 }) {
+  const { t } = useTranslation();
   return (
     <div className={styles.run}>
       <button
@@ -158,7 +172,7 @@ function RunSummary({
         onClick={onToggle}
         aria-expanded={expanded}
       >
-        <ChevronRight
+        <Icon name="chevron-right"
           size={14}
           className={`${styles.chevron} ${expanded ? styles.chevronOpen : ""}`}
           aria-hidden="true"
@@ -167,14 +181,14 @@ function RunSummary({
           className={styles.runTitle}
           title={run.tooltip ?? run.label ?? undefined}
         >
-          {run.label ?? `Run ${run.sequence}`}
+          {run.label ?? t("tasks_run_n", { sequence: run.sequence })}
         </span>
-        <span className={styles.runMeta}>
-          {run.completedCount}/{run.totalCount}
-        </span>
+        {run.agent && <SubagentStatus status={run.agent.status} />}
+        {(!run.agent || run.totalCount > 0) && <span className={styles.runMeta}>{run.completedCount}/{run.totalCount}</span>}
       </button>
       {expanded && (
         <div className={styles.runTasks}>
+          {run.agent && <SubagentDetails agent={run.agent} />}
           {run.explanation && (
             <div className={styles.explanation}>{run.explanation}</div>
           )}
@@ -185,14 +199,30 @@ function RunSummary({
   );
 }
 
+const NO_PROCESSES: readonly AgentProcessRow[] = [];
+
+/**
+ * The Agents tab's scroll pane, in the design's order: the current
+ * checklist; agents (launched agents, sub-agents, teammate lanes);
+ * processes (the workspace's background processes, then the chat's live
+ * process tree); history. Its empty line shows only when every one of
+ * those is empty.
+ */
 export const TaskList = memo(function TaskList({
   taskHistory,
+  workspaceId,
+  backgroundProcesses = NO_PROCESSES,
 }: {
   taskHistory: WorkspaceTaskHistoryResult;
+  /** Owner of `backgroundProcesses`; clicking one opens its terminal tab. */
+  workspaceId?: string;
+  backgroundProcesses?: readonly AgentProcessRow[];
 }) {
+  const { t } = useTranslation();
   const [expandedRuns, setExpandedRuns] = useState<Record<string, boolean>>({});
   const listRef = useRef<HTMLDivElement>(null);
-  const { current, sessions, siblings, subagents, loading } = taskHistory;
+  const { current, sessions, siblings, subagents } = taskHistory;
+  const historyRuns = sessions.flatMap((entry) => entry.runs);
 
   // The active task drives auto-scroll: when its id changes the hook brings
   // the matching row into view (unless the user has scrolled away).
@@ -204,23 +234,27 @@ export const TaskList = memo(function TaskList({
 
   const hasCurrent = current.tasks.length > 0;
   const hasHistory = sessions.length > 0;
-  const hasSubagents = subagents.length > 0;
   const hasSiblings = siblings.length > 0;
-  const isEmpty = !hasCurrent && !hasHistory && !hasSubagents && !hasSiblings;
+  const processes = workspaceId ? backgroundProcesses : NO_PROCESSES;
+  const childWork = useChildWorkCounts();
+  const statusLine = agentsTabStatusLine(taskHistory, {
+    backgroundProcesses: processes.length,
+    ...childWork,
+  });
 
   return (
     <div className={styles.container}>
       <BoundedScrollPane ref={listRef} className={styles.list}>
-        {isEmpty && (
+        {statusLine && (
           <div className={styles.empty}>
-            {loading ? "Loading tasks..." : "No tasks"}
+            {statusLine === "loading" ? t("tasks_loading") : t("tasks_none")}
           </div>
         )}
 
         {hasCurrent && (
-          <section className={styles.section} aria-label="Current tasks">
+          <section className={styles.section} aria-label={t("tasks_current_aria")}>
             <div className={styles.sectionHeader}>
-              <span>Current</span>
+              <span>{t("tasks_current")}</span>
               <span className={styles.sectionMeta}>
                 {current.completedCount}/{current.totalCount}
               </span>
@@ -236,15 +270,20 @@ export const TaskList = memo(function TaskList({
           </section>
         )}
 
-        {hasSubagents &&
-          subagents.map((run) => <SubagentSection key={run.id} run={run} />)}
+        <ChildRunList />
+        <SubagentPane
+          workspaceId={workspaceId}
+          runs={subagents}
+          historyRuns={historyRuns}
+          renderRunTasks={(run) => <TaskRows tasks={run.tasks} />}
+        />
 
         {hasSiblings &&
           siblings.map((sibling) => (
             <section
               key={`sibling-${sibling.session.id}`}
               className={styles.section}
-              aria-label={`Sibling session: ${sibling.session.name}`}
+              aria-label={t("tasks_sibling_aria", { name: sibling.session.name })}
             >
               <div className={styles.sectionHeader}>
                 <span
@@ -267,10 +306,15 @@ export const TaskList = memo(function TaskList({
             </section>
           ))}
 
+        {workspaceId && processes.length > 0 && (
+          <AgentProcessesSection workspaceId={workspaceId} processes={processes} />
+        )}
+        <ChildProcessList />
+
         {hasHistory && (
-          <section className={styles.section} aria-label="Task history">
+          <section className={styles.section} aria-label={t("tasks_history_aria")}>
             <div className={styles.sectionHeader}>
-              <span>History</span>
+              <span>{t("tasks_history")}</span>
               <span className={styles.sectionMeta}>
                 {taskHistory.historyRunCount}
               </span>
@@ -280,7 +324,7 @@ export const TaskList = memo(function TaskList({
                 <div className={styles.sessionHeader}>
                   <span className={styles.sessionName}>{session.name}</span>
                   {session.status === "Archived" && (
-                    <span className={styles.archivedBadge}>Archived</span>
+                    <span className={styles.archivedBadge}>{t("tasks_archived")}</span>
                   )}
                 </div>
                 {runs.map((run) => {
@@ -311,10 +355,10 @@ export const TaskList = memo(function TaskList({
           type="button"
           className={styles.jumpToCurrent}
           onClick={jumpToActive}
-          aria-label="Jump to current task"
+          aria-label={t("tasks_jump_aria")}
         >
-          <ChevronDown size={14} aria-hidden="true" />
-          <span>Jump to current</span>
+          <Icon name="chevron-down" size={14} aria-hidden="true" />
+          <span>{t("tasks_jump")}</span>
         </button>
       )}
     </div>

@@ -1,8 +1,19 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const { getAppSettingMock } = vi.hoisted(() => ({
+  getAppSettingMock: vi.fn<(key: string) => Promise<string | null>>(async () => null),
+}));
+vi.mock("../services/tauri", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../services/tauri")>()),
+  getAppSetting: (key: string) => getAppSettingMock(key),
+}));
+
 import {
   applyPersistedViewState,
   buildPersistedViewState,
   createViewStatePersistenceController,
+  hydratePersistedViewState,
+  parsePersistedViewState,
   type PersistedViewStateV1,
 } from "./useViewTogglePersistence";
 import { fileBufferKey } from "../stores/slices/fileTreeSlice";
@@ -43,10 +54,15 @@ function makePersistedState(
     terminalHeight: 300,
     composerHeight: 52,
     rightSidebarTab: "files",
-    sidebarGroupBy: "repo",
+    sidebarGroupBy: "project",
+    sidebarSortBy: "manual",
     sidebarRepoFilter: "all",
     sidebarShowArchived: false,
     sidebarShowTurnCount: false,
+    sidebarShowPrTag: true,
+    sidebarShowBranch: true,
+    sidebarHideSleeping: false,
+    sidebarHideBaseBranch: false,
     selectedWorkspaceId: null,
     selectedSessionIdByWorkspaceId: {},
     repoCollapsed: {},
@@ -59,6 +75,7 @@ function makePersistedState(
     diffSelectionByWorkspace: {},
     tabOrderByWorkspace: {},
     activeTerminalTabId: {},
+    revealedTerminalTabIds: {},
     terminalPaneTrees: {},
     activeTerminalPaneId: {},
     ...overrides,
@@ -71,16 +88,21 @@ function resetStore() {
     selectedSessionIdByWorkspaceId: {},
     sidebarVisible: true,
     rightSidebarVisible: false,
-    terminalPanelVisible: false,
+    terminalViewByWorkspace: {},
     sidebarWidth: 260,
     rightSidebarWidth: 250,
     terminalHeight: 300,
     composerHeight: 52,
     rightSidebarTabByWorkspace: {},
-    sidebarGroupBy: "repo",
+    sidebarGroupBy: "project",
+    sidebarSortBy: "manual",
     sidebarRepoFilter: "all",
     sidebarShowArchived: false,
     sidebarShowTurnCount: false,
+    sidebarShowPrTag: true,
+    sidebarShowBranch: true,
+    sidebarHideSleeping: false,
+    sidebarHideBaseBranch: false,
     repoCollapsed: {},
     statusGroupCollapsed: {},
     allFilesExpandedDirsByWorkspace: {},
@@ -103,6 +125,63 @@ function resetStore() {
 
 describe("view state persistence", () => {
   beforeEach(resetStore);
+
+  it("reads the previous release's sidebar view state", () => {
+    // What the previous release wrote: group by "status" / "repo", a single
+    // repo id (or "all"), and none of the new view-menu fields.
+    const legacy = (overrides: Record<string, unknown>) =>
+      JSON.stringify({ version: 1, sidebarRepoFilter: "all", ...overrides });
+
+    const status = parsePersistedViewState(
+      legacy({ sidebarGroupBy: "status", sidebarRepoFilter: "repo-a" }),
+    )!;
+    expect(status.sidebarGroupBy).toBe("pr");
+    expect(status.sidebarRepoFilter).toEqual(["repo-a"]);
+
+    const repo = parsePersistedViewState(legacy({ sidebarGroupBy: "repo" }))!;
+    expect(repo.sidebarGroupBy).toBe("project");
+    expect(repo.sidebarRepoFilter).toBe("all");
+    expect(repo.sidebarSortBy).toBe("manual");
+    expect(repo.sidebarShowPrTag).toBe(true);
+    expect(repo.sidebarShowBranch).toBe(true);
+    expect(repo.sidebarHideBaseBranch).toBe(false);
+  });
+
+  it("reads the pre-view-state group-by key's old values as their new names", async () => {
+    const legacy: Record<string, string> = { "view:sidebar_group_by": "status" };
+    getAppSettingMock.mockImplementation(async (key) => legacy[key] ?? null);
+    await hydratePersistedViewState([]);
+    expect(useAppStore.getState().sidebarGroupBy).toBe("pr");
+
+    legacy["view:sidebar_group_by"] = "repo";
+    useAppStore.setState({ sidebarGroupBy: "none" });
+    await hydratePersistedViewState([]);
+    expect(useAppStore.getState().sidebarGroupBy).toBe("project");
+    getAppSettingMock.mockReset();
+    getAppSettingMock.mockImplementation(async () => null);
+  });
+
+  it("round-trips the new sidebar view fields", () => {
+    useAppStore.setState({
+      sidebarGroupBy: "agent",
+      sidebarSortBy: "recent",
+      sidebarRepoFilter: ["repo-a", "repo-b"],
+      sidebarShowPrTag: false,
+      sidebarShowBranch: false,
+      sidebarHideBaseBranch: true,
+    });
+    const parsed = parsePersistedViewState(
+      JSON.stringify(buildPersistedViewState(useAppStore.getState())),
+    )!;
+    expect(parsed).toMatchObject({
+      sidebarGroupBy: "agent",
+      sidebarSortBy: "recent",
+      sidebarRepoFilter: ["repo-a", "repo-b"],
+      sidebarShowPrTag: false,
+      sidebarShowBranch: false,
+      sidebarHideBaseBranch: true,
+    });
+  });
 
   it("serializes UI state without unsaved file buffers or live PTY fields", () => {
     const key = fileBufferKey("ws-a", "src/main.ts");
@@ -158,10 +237,12 @@ describe("view state persistence", () => {
         tabOrderByWorkspace: {
           "ws-a": [
             { kind: "session", sessionId: "session-2" },
+            { kind: "terminal", terminalTabId: 7 },
             { kind: "file", path: "src/main.ts" },
           ],
         },
         activeTerminalTabId: { "ws-a": 7 },
+        revealedTerminalTabIds: { "ws-a": [7] },
         terminalPaneTrees: {
           7: {
             kind: "split",
@@ -191,6 +272,45 @@ describe("view state persistence", () => {
     });
     expect(state.activeTerminalTabId["ws-a"]).toBe(7);
     expect(state.activeTerminalPaneId[7]).toBe("leaf-2");
+    // Terminal tabs the user opened come back in the strip after a restart.
+    expect(state.revealedTerminalTabIds).toEqual({ "ws-a": [7] });
+    // Terminal tabs load after view state, so their place in the strip is
+    // kept rather than filtered against an empty tab list.
+    expect(state.tabOrderByWorkspace["ws-a"]).toEqual([
+      { kind: "session", sessionId: "session-2" },
+      { kind: "terminal", terminalTabId: 7 },
+      { kind: "file", path: "src/main.ts" },
+    ]);
+  });
+
+  // State written before terminals moved into the strip has no opened-tab
+  // list: its auto-created "Terminal 1" rows must not appear in every
+  // workspace's strip.
+  it("reads a missing opened-terminal list as none opened", () => {
+    const parsed = parsePersistedViewState(JSON.stringify({ version: 1 }))!;
+    expect(parsed.revealedTerminalTabIds).toEqual({});
+    const withIds = parsePersistedViewState(
+      JSON.stringify({ version: 1, revealedTerminalTabIds: { "ws-a": [4, "x", -1, 5] } }),
+    )!;
+    expect(withIds.revealedTerminalTabIds).toEqual({ "ws-a": [4, 5] });
+  });
+
+  it("parses terminal entries in the saved tab order and drops malformed ones", () => {
+    const parsed = parsePersistedViewState(
+      JSON.stringify({
+        version: 1,
+        tabOrderByWorkspace: {
+          "ws-a": [
+            { kind: "terminal", terminalTabId: 3 },
+            { kind: "terminal", terminalTabId: "3" },
+            { kind: "terminal" },
+          ],
+        },
+      }),
+    )!;
+    expect(parsed.tabOrderByWorkspace["ws-a"]).toEqual([
+      { kind: "terminal", terminalTabId: 3 },
+    ]);
   });
 
   it("drops stale workspace-scoped state and falls back to the dashboard", () => {
@@ -228,19 +348,35 @@ describe("view state persistence", () => {
   it("keeps repo filters only when the repository still has active workspaces", () => {
     applyPersistedViewState(
       makePersistedState({
-        sidebarRepoFilter: "repo-live",
+        sidebarRepoFilter: ["repo-live"],
       }),
       [makeWorkspace("live", "Active", "repo-live")],
     );
-    expect(useAppStore.getState().sidebarRepoFilter).toBe("repo-live");
+    expect(useAppStore.getState().sidebarRepoFilter).toEqual(["repo-live"]);
 
     applyPersistedViewState(
       makePersistedState({
-        sidebarRepoFilter: "repo-archived",
+        sidebarRepoFilter: ["repo-archived"],
       }),
       [makeWorkspace("archived", "Archived", "repo-archived")],
     );
     expect(useAppStore.getState().sidebarRepoFilter).toBe("all");
+  });
+
+  it("drops dead projects from a multi-project filter", () => {
+    applyPersistedViewState(
+      makePersistedState({ sidebarRepoFilter: ["repo-live", "repo-gone"] }),
+      [makeWorkspace("live", "Active", "repo-live")],
+    );
+    expect(useAppStore.getState().sidebarRepoFilter).toEqual(["repo-live"]);
+  });
+
+  it("keeps collapsed agent groups across a restart", () => {
+    applyPersistedViewState(
+      makePersistedState({ statusGroupCollapsed: { "agent:idle": true, "agent:bogus": true } }),
+      [],
+    );
+    expect(useAppStore.getState().statusGroupCollapsed).toEqual({ "agent:idle": true });
   });
 
   it("drops stale collapsed repo and status group state", () => {

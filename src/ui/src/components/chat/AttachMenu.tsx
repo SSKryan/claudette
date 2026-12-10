@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback, useRef } from "react";
 import { useTranslation } from "react-i18next";
-import { Paperclip, Settings } from "lucide-react";
+import { Icon } from "../ui";
 import { useAppStore } from "../../stores/useAppStore";
 import {
   loadRepositoryMcps,
@@ -16,6 +16,7 @@ import styles from "./AttachMenu.module.css";
 interface AttachMenuProps {
   repoId: string | undefined;
   onAttachFiles: () => void;
+  onAddDirectory?: () => void;
   onClose: () => void;
   isRemote: boolean;
 }
@@ -37,6 +38,7 @@ function dotColor(state: McpConnectionState | undefined): string {
 export function AttachMenu({
   repoId,
   onAttachFiles,
+  onAddDirectory,
   onClose,
   isRemote,
 }: AttachMenuProps) {
@@ -142,9 +144,25 @@ export function AttachMenu({
             }
           >
             <span className={styles.menuIcon}>
-              <Paperclip size={14} />
+              <Icon name="attach" size={14} />
             </span>
             {t("add_files")}
+          </button>
+        )}
+        {browseAvailable && onAddDirectory && (
+          <button
+            type="button"
+            className={styles.menuItem}
+            onClick={onAddDirectory}
+            disabled={isRemote}
+            title={
+              isRemote ? t("add_directory_remote_unsupported") : undefined
+            }
+          >
+            <span className={styles.menuIcon}>
+              <Icon name="folder-new" size={14} />
+            </span>
+            {t("add_directory")}
           </button>
         )}
         {!browseAvailable && (
@@ -161,7 +179,7 @@ export function AttachMenu({
             style={{ opacity: 0.7, cursor: "default" }}
           >
             <span className={styles.menuIcon}>
-              <Paperclip size={14} />
+              <Icon name="attach" size={14} />
             </span>
             {tCommon("file_picker_unavailable_attachment")}
           </button>
@@ -247,7 +265,7 @@ export function AttachMenu({
             <div className={styles.divider} />
             <button className={styles.manageItem} onClick={handleManage}>
               <span className={styles.menuIcon}>
-                <Settings size={14} />
+                <Icon name="settings" size={14} />
               </span>
               {t("manage_connectors")}
             </button>

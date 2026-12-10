@@ -3,6 +3,8 @@ use std::path::Path;
 use crate::env::WorkspaceEnv;
 use crate::env_provider::ResolvedEnv;
 
+use super::acp::AcpSession;
+use super::antigravity_acp::AntigravityAcpSession;
 use super::codex_app_server::CodexAppServerSession;
 use super::{
     AgentEvent, AgentSettings, ControlResponsePayload, FileAttachment, PersistentSession,
@@ -14,6 +16,8 @@ use super::{
 pub enum AgentHarnessKind {
     ClaudeCode,
     CodexAppServer,
+    AntigravityAcp,
+    Acp,
 }
 
 /// Capabilities that affect which chat/session features a harness can support
@@ -50,6 +54,28 @@ impl AgentHarnessCapabilities {
             attachments: true,
         }
     }
+
+    pub const fn antigravity_acp() -> Self {
+        Self {
+            persistent_sessions: true,
+            steer_turn: false,
+            host_permission_prompts: true,
+            remote_control: false,
+            mcp_config: true,
+            attachments: true,
+        }
+    }
+
+    pub const fn acp() -> Self {
+        Self {
+            persistent_sessions: true,
+            steer_turn: false,
+            host_permission_prompts: true,
+            remote_control: false,
+            mcp_config: true,
+            attachments: true,
+        }
+    }
 }
 
 /// Borrowed spawn parameters for a persistent agent session. This keeps the
@@ -65,6 +91,8 @@ pub struct PersistentSessionStart<'a> {
     pub settings: &'a AgentSettings,
     pub workspace_env: Option<&'a WorkspaceEnv>,
     pub resolved_env: Option<&'a ResolvedEnv>,
+    /// Chat identity for `claudette agent run`; `None` clears inherited vars.
+    pub agent_identity: Option<&'a crate::child_run::AgentIdentity>,
 }
 
 /// Adapter for the existing Claude Code stream-json process protocol.
@@ -86,6 +114,7 @@ impl ClaudeCodeHarness {
             params.settings,
             params.workspace_env,
             params.resolved_env,
+            params.agent_identity,
         )
         .await
     }
@@ -100,6 +129,8 @@ impl ClaudeCodeHarness {
 pub enum AgentSession {
     ClaudeCode(PersistentSession),
     CodexAppServer(CodexAppServerSession),
+    AntigravityAcp(AntigravityAcpSession),
+    Acp(AcpSession),
 }
 
 impl AgentSession {
@@ -111,10 +142,20 @@ impl AgentSession {
         Self::CodexAppServer(session)
     }
 
+    pub fn from_antigravity_acp(session: AntigravityAcpSession) -> Self {
+        Self::AntigravityAcp(session)
+    }
+
+    pub fn from_acp(session: AcpSession) -> Self {
+        Self::Acp(session)
+    }
+
     pub fn kind(&self) -> AgentHarnessKind {
         match self {
             Self::ClaudeCode(_) => AgentHarnessKind::ClaudeCode,
             Self::CodexAppServer(_) => AgentHarnessKind::CodexAppServer,
+            Self::AntigravityAcp(_) => AgentHarnessKind::AntigravityAcp,
+            Self::Acp(_) => AgentHarnessKind::Acp,
         }
     }
 
@@ -122,6 +163,8 @@ impl AgentSession {
         match self {
             Self::ClaudeCode(_) => AgentHarnessCapabilities::claude_code(),
             Self::CodexAppServer(_) => AgentHarnessCapabilities::codex_app_server(),
+            Self::AntigravityAcp(_) => AgentHarnessCapabilities::antigravity_acp(),
+            Self::Acp(_) => AgentHarnessCapabilities::acp(),
         }
     }
 
@@ -129,6 +172,8 @@ impl AgentSession {
         match self {
             Self::ClaudeCode(session) => session.pid(),
             Self::CodexAppServer(session) => session.pid(),
+            Self::AntigravityAcp(session) => session.pid(),
+            Self::Acp(session) => session.pid(),
         }
     }
 
@@ -145,6 +190,8 @@ impl AgentSession {
                     .await
             }
             Self::CodexAppServer(session) => session.send_turn(prompt, attachments).await,
+            Self::AntigravityAcp(session) => session.send_turn(prompt, attachments).await,
+            Self::Acp(session) => session.send_turn(prompt, attachments).await,
         }
     }
 
@@ -156,6 +203,42 @@ impl AgentSession {
         match self {
             Self::ClaudeCode(session) => session.steer_user_message(prompt, attachments).await,
             Self::CodexAppServer(session) => session.steer_turn(prompt, attachments).await,
+            Self::AntigravityAcp(_) => {
+                Err("Antigravity ACP does not support mid-turn steering yet".to_string())
+            }
+            Self::Acp(_) => Err("ACP does not support mid-turn steering yet".to_string()),
+        }
+    }
+
+    /// Retained child prompts for this connection, independent of stream lag.
+    pub fn child_control_replay(&self) -> Option<super::ChildControlReplay> {
+        match self {
+            Self::ClaudeCode(_) => None,
+            Self::CodexAppServer(session) => Some(session.child_control_replay()),
+            Self::AntigravityAcp(session) => Some(session.child_control_replay()),
+            Self::Acp(session) => Some(session.child_control_replay()),
+        }
+    }
+
+    /// Receiver for turns the Claude CLI starts on its own (see
+    /// [`super::detached_turn`]). `None` for other harnesses, which do not
+    /// start turns by themselves, and after the first call.
+    pub fn take_detached_turns(
+        &self,
+    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<super::detached_turn::DetachedTurnSignal>>
+    {
+        match self {
+            Self::ClaudeCode(session) => session.take_detached_turns(),
+            Self::CodexAppServer(_) | Self::AntigravityAcp(_) | Self::Acp(_) => None,
+        }
+    }
+
+    /// How many turns the process has started on its own. Always 0 for
+    /// harnesses that never do.
+    pub fn detached_turns_started(&self) -> u64 {
+        match self {
+            Self::ClaudeCode(session) => session.detached_turns_started(),
+            Self::CodexAppServer(_) | Self::AntigravityAcp(_) | Self::Acp(_) => 0,
         }
     }
 
@@ -163,6 +246,8 @@ impl AgentSession {
         match self {
             Self::ClaudeCode(session) => session.subscribe(),
             Self::CodexAppServer(session) => session.subscribe(),
+            Self::AntigravityAcp(session) => session.subscribe(),
+            Self::Acp(session) => session.subscribe(),
         }
     }
 
@@ -176,6 +261,10 @@ impl AgentSession {
             Self::CodexAppServer(session) => {
                 session.send_control_response(request_id, response).await
             }
+            Self::AntigravityAcp(session) => {
+                session.send_control_response(request_id, response).await
+            }
+            Self::Acp(session) => session.send_control_response(request_id, response).await,
         }
     }
 
@@ -185,6 +274,10 @@ impl AgentSession {
             Self::CodexAppServer(_) => {
                 Err(format!("Codex app-server cannot stop task `{task_id}` yet"))
             }
+            Self::AntigravityAcp(_) => {
+                Err(format!("Antigravity ACP cannot stop task `{task_id}` yet"))
+            }
+            Self::Acp(_) => Err(format!("ACP cannot stop task `{task_id}` yet")),
         }
     }
 
@@ -192,6 +285,8 @@ impl AgentSession {
         match self {
             Self::ClaudeCode(session) => super::process::stop_agent(session.pid()).await,
             Self::CodexAppServer(session) => session.interrupt_turn().await,
+            Self::AntigravityAcp(session) => session.interrupt_turn().await,
+            Self::Acp(session) => session.interrupt_turn().await,
         }
     }
 
@@ -214,6 +309,14 @@ impl AgentSession {
                     .to_string(),
             ),
             Self::CodexAppServer(session) => session.start_compact().await,
+            Self::AntigravityAcp(_) => Err(
+                "Antigravity ACP does not expose a separate start_compact RPC; send `/compact` directly."
+                    .to_string(),
+            ),
+            Self::Acp(_) => Err(
+                "ACP does not expose a separate start_compact RPC; send `/compact` directly."
+                    .to_string(),
+            ),
         }
     }
 
@@ -226,6 +329,54 @@ impl AgentSession {
             Self::CodexAppServer(_) => {
                 Err("Codex app-server does not support Claude Remote Control".to_string())
             }
+            Self::AntigravityAcp(_) => {
+                Err("Antigravity ACP does not support Claude Remote Control".to_string())
+            }
+            Self::Acp(_) => Err("ACP does not support Claude Remote Control".to_string()),
+        }
+    }
+
+    /// Slash commands dynamically advertised by an ACP server (`available_commands_update`).
+    /// Empty for harnesses that use static file-based slash discovery.
+    pub async fn acp_available_commands(&self) -> Vec<super::acp::AcpSlashCommand> {
+        match self {
+            Self::AntigravityAcp(session) => session.available_commands().await,
+            Self::Acp(session) => session.available_commands().await,
+            Self::ClaudeCode(_) | Self::CodexAppServer(_) => Vec::new(),
+        }
+    }
+
+    /// Apply model, effort, and mode changes live on an active ACP session
+    /// without tearing down the subprocess.
+    pub async fn update_acp_session_config(
+        &self,
+        model: Option<&str>,
+        effort: Option<&str>,
+        permission_level: super::acp::AcpPermissionLevel,
+        plan_mode: bool,
+    ) -> Result<(), String> {
+        match self {
+            Self::AntigravityAcp(session) => {
+                session
+                    .update_session_config(model, effort, permission_level, plan_mode)
+                    .await
+            }
+            Self::Acp(session) => {
+                session
+                    .update_session_config(model, effort, permission_level, plan_mode)
+                    .await
+            }
+            Self::ClaudeCode(_) | Self::CodexAppServer(_) => Ok(()),
+        }
+    }
+
+    /// Fork the active ACP session via `session/fork` when supported by the
+    /// harness, returning the new remote session ID.
+    pub async fn fork_acp_session(&self) -> Option<Result<String, String>> {
+        match self {
+            Self::AntigravityAcp(session) => Some(session.fork_session().await),
+            Self::Acp(session) => Some(session.fork_session().await),
+            Self::ClaudeCode(_) | Self::CodexAppServer(_) => None,
         }
     }
 }
@@ -266,9 +417,25 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_acp_capabilities_are_harness_specific() {
+        assert_eq!(
+            AgentHarnessCapabilities::antigravity_acp(),
+            AgentHarnessCapabilities {
+                persistent_sessions: true,
+                steer_turn: false,
+                host_permission_prompts: true,
+                remote_control: false,
+                mcp_config: true,
+                attachments: true,
+            }
+        );
+    }
+
+    #[test]
     fn agent_session_capabilities_stay_explicit_per_variant() {
         assert!(AgentHarnessCapabilities::claude_code().remote_control);
         assert!(!AgentHarnessCapabilities::codex_app_server().remote_control);
+        assert!(!AgentHarnessCapabilities::antigravity_acp().remote_control);
     }
 
     #[test]

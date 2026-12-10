@@ -46,7 +46,7 @@
 }
 
 .toolName {
-  color: var(--tool-agent);
+  color: var(--text-primary);
   font-weight: var(--fw-medium);
   font-size: var(--fs-xs);
   flex-shrink: 0;
@@ -155,22 +155,6 @@
 .stateIcon {
   text-align: center;
   line-height: 1;
-}
-
-.stateQueued {
-  color: var(--text-faint);
-}
-
-.stateProgress {
-  color: var(--accent-primary);
-}
-
-.stateDone {
-  color: var(--accent-success);
-}
-
-.stateError {
-  color: var(--accent-error);
 }
 
 .agentLabel {

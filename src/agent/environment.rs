@@ -18,6 +18,62 @@ pub(crate) fn apply_teammate_command_override(cmd: &mut Command, enabled: bool) 
     }
 }
 
+const CLAUDE_CODE_ARTIFACT: &str = "CLAUDE_CODE_ARTIFACT";
+
+/// Opt Claude Code into its artifact tools (`Artifact`, `ArtifactComments`,
+/// `ArtifactData` and the `claude-artifacts` MCP server).
+///
+/// Claude Code turns these off by default for SDK/headless entrypoints
+/// (`claude -p`), which is how Claudette runs every agent. The CLI logs
+/// `Artifacts MCP server not added: artifact_tool_off (sdk_default_off)` and
+/// the agent tells the user it cannot publish an HTML artifact. Setting
+/// `CLAUDE_CODE_ARTIFACT=1` restores the interactive default.
+///
+/// A value the user already chose wins: one set on the command (workspace
+/// env providers, the captured shell env) or inherited from Claudette's own
+/// process, so `CLAUDE_CODE_ARTIFACT=0` still turns the tools off. The CLI
+/// ignores the opt-in for third-party providers, so custom backends are
+/// unaffected.
+///
+/// `opt_in` is false only when the user turned Claude artifacts off in
+/// Settings → Agents → Documents (and documents are enabled); Claudette then
+/// leaves the variable alone, so a value the user set themselves still wins.
+pub(crate) fn apply_artifact_opt_in(cmd: &mut Command, opt_in: bool) {
+    let inherited = std::env::var_os(CLAUDE_CODE_ARTIFACT);
+    apply_artifact_mode_with(cmd, inherited.as_deref(), opt_in);
+}
+
+fn apply_artifact_mode_with(cmd: &mut Command, inherited: Option<&OsStr>, opt_in: bool) {
+    if opt_in {
+        apply_artifact_opt_in_with(cmd, inherited);
+    }
+}
+
+fn apply_artifact_opt_in_with(cmd: &mut Command, inherited: Option<&OsStr>) {
+    let set_on_command = cmd
+        .as_std()
+        .get_envs()
+        .any(|(key, _)| key == OsStr::new(CLAUDE_CODE_ARTIFACT));
+    if !set_on_command && inherited.is_none() {
+        cmd.env(CLAUDE_CODE_ARTIFACT, "1");
+    }
+}
+
+/// Point Claude Code's hook commands back at the per-session bridge. Every
+/// process the agent spawns (Bash tools included) inherits this env, so it
+/// carries only the hook credential. The full token reaches the MCP server
+/// through its own `--mcp-config` env block; strip any inherited copy here.
+pub(crate) fn apply_hook_bridge_env(cmd: &mut Command, bridge: Option<&super::AgentHookBridge>) {
+    use crate::agent_mcp::server::{ENV_HOOK_TOKEN, ENV_SOCKET_ADDR, ENV_TOKEN};
+
+    cmd.env_remove(ENV_TOKEN);
+    let Some(bridge) = bridge else {
+        return;
+    };
+    cmd.env(ENV_SOCKET_ADDR, &bridge.socket_addr);
+    cmd.env(ENV_HOOK_TOKEN, &bridge.hook_token);
+}
+
 /// Apply workspace provider env to Claude Code without letting provider PATH
 /// output break the CLI wrapper itself. Providers keep precedence, but the
 /// app's enriched PATH is appended so `/usr/bin/env bash` and other system
@@ -166,6 +222,71 @@ mod tests {
         );
     }
 
+    fn artifact_env(cmd: &tokio::process::Command) -> Option<Option<std::ffi::OsString>> {
+        cmd.as_std()
+            .get_envs()
+            .find(|(key, _)| *key == OsStr::new("CLAUDE_CODE_ARTIFACT"))
+            .map(|(_, value)| value.map(|v| v.to_os_string()))
+    }
+
+    #[test]
+    fn artifact_opt_in_enables_when_unset() {
+        let mut cmd = crate::process::command("claude");
+        super::apply_artifact_opt_in_with(&mut cmd, None);
+        assert_eq!(artifact_env(&cmd), Some(Some("1".into())));
+    }
+
+    #[test]
+    fn artifact_opt_in_keeps_value_set_on_command() {
+        let mut cmd = crate::process::command("claude");
+        cmd.env("CLAUDE_CODE_ARTIFACT", "0");
+        super::apply_artifact_opt_in_with(&mut cmd, None);
+        assert_eq!(artifact_env(&cmd), Some(Some("0".into())));
+    }
+
+    #[test]
+    fn artifact_opt_in_keeps_explicit_removal_on_command() {
+        let mut cmd = crate::process::command("claude");
+        cmd.env_remove("CLAUDE_CODE_ARTIFACT");
+        super::apply_artifact_opt_in_with(&mut cmd, None);
+        assert_eq!(artifact_env(&cmd), Some(None));
+    }
+
+    #[test]
+    fn artifact_opt_in_keeps_inherited_value() {
+        let mut cmd = crate::process::command("claude");
+        super::apply_artifact_opt_in_with(&mut cmd, Some(OsStr::new("0")));
+        assert_eq!(artifact_env(&cmd), None);
+    }
+
+    #[test]
+    fn artifact_mode_on_sets_the_opt_in_when_unset() {
+        // prefer_documents, agent_chooses and documents-off all reach here.
+        let mut cmd = crate::process::command("claude");
+        super::apply_artifact_mode_with(&mut cmd, None, true);
+        assert_eq!(artifact_env(&cmd), Some(Some("1".into())));
+    }
+
+    #[test]
+    fn artifact_mode_off_leaves_the_variable_unset() {
+        let mut cmd = crate::process::command("claude");
+        super::apply_artifact_mode_with(&mut cmd, None, false);
+        assert_eq!(artifact_env(&cmd), None);
+    }
+
+    #[test]
+    fn artifact_mode_off_still_lets_an_explicit_value_win() {
+        let mut cmd = crate::process::command("claude");
+        cmd.env("CLAUDE_CODE_ARTIFACT", "1");
+        super::apply_artifact_mode_with(&mut cmd, None, false);
+        assert_eq!(artifact_env(&cmd), Some(Some("1".into())));
+    }
+
+    #[test]
+    fn artifact_env_var_name_matches_claude_code() {
+        assert_eq!(super::CLAUDE_CODE_ARTIFACT, "CLAUDE_CODE_ARTIFACT");
+    }
+
     #[tokio::test]
     async fn agent_command_does_not_wrap_for_direnv_only() {
         let resolved = ResolvedEnv {
@@ -190,5 +311,138 @@ mod tests {
 
         assert_eq!(built.invocation_program, OsStr::new("claude"));
         assert_eq!(built.invocation_args, ["--print"]);
+    }
+}
+
+/// What a process spawned by the agent (a Bash tool, a script) can do with the
+/// bridge env it inherits.
+#[cfg(test)]
+mod hook_bridge_scope_tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::apply_hook_bridge_env;
+    use crate::agent::AgentHookBridge;
+    use crate::agent_mcp::bridge::{McpBridgeSession, Sink};
+    use crate::agent_mcp::protocol::{BridgePayload, BridgeRequest, BridgeResponse};
+    use crate::agent_mcp::server::{ENV_HOOK_TOKEN, ENV_SOCKET_ADDR, ENV_TOKEN, send_to_bridge};
+
+    struct CountingSink(AtomicU32);
+
+    impl Sink for CountingSink {
+        fn handle(
+            &self,
+            _payload: BridgePayload,
+        ) -> Pin<Box<dyn Future<Output = BridgeResponse> + Send + '_>> {
+            Box::pin(async move {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                BridgeResponse::message("ok")
+            })
+        }
+    }
+
+    /// The env a child of the agent inherits from the helper.
+    fn inherited_env(bridge: &AgentHookBridge) -> Vec<(String, String)> {
+        let mut cmd = crate::process::command("true");
+        apply_hook_bridge_env(&mut cmd, Some(bridge));
+        cmd.as_std()
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn agent_env_carries_only_the_hook_credential() {
+        let bridge = AgentHookBridge {
+            command: "hook".into(),
+            socket_addr: "s.sock".into(),
+            hook_token: "hook-cred".into(),
+            mcp_server_token: "full-token".into(),
+        };
+        let env = inherited_env(&bridge);
+        assert!(env.iter().all(|(_, v)| v != "full-token"), "{env:?}");
+        assert!(env.iter().all(|(k, _)| k != ENV_TOKEN));
+        assert!(env.contains(&(ENV_HOOK_TOKEN.into(), "hook-cred".into())));
+    }
+
+    #[test]
+    fn agent_env_drops_an_inherited_full_token() {
+        for bridge in [
+            None,
+            Some(AgentHookBridge {
+                command: "hook".into(),
+                socket_addr: "s.sock".into(),
+                hook_token: "hook-cred".into(),
+                mcp_server_token: "full-token".into(),
+            }),
+        ] {
+            let mut cmd = crate::process::command("true");
+            cmd.env(ENV_TOKEN, "outer-full-token");
+            apply_hook_bridge_env(&mut cmd, bridge.as_ref());
+            assert!(
+                cmd.as_std()
+                    .get_envs()
+                    .any(|(k, v)| k == ENV_TOKEN && v.is_none())
+            );
+        }
+    }
+
+    /// The hook command reads back exactly what the agent env provides.
+    #[tokio::test]
+    async fn hook_command_reads_the_agent_env_and_delivers_hook_events() {
+        let sink = Arc::new(CountingSink(AtomicU32::new(0)));
+        let session = McpBridgeSession::start(Arc::clone(&sink)).await.unwrap();
+        let bridge = AgentHookBridge::new("hook".into(), session.handle());
+        let env = inherited_env(&bridge);
+        let (socket, token) = crate::agent_mcp::hook::bridge_credentials(|name| {
+            env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+        })
+        .expect("hook finds its credentials");
+        assert_eq!(token, session.handle().hook_token);
+
+        let req = BridgeRequest {
+            token,
+            payload: BridgePayload::HookEvent {
+                input: serde_json::json!({"hook_event_name": "SubagentStart", "agent_id": "a"}),
+            },
+        };
+        assert!(send_to_bridge(&socket, &req).await.unwrap().ok);
+        assert_eq!(sink.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn inherited_env_cannot_send_non_hook_payloads() {
+        let sink = Arc::new(CountingSink(AtomicU32::new(0)));
+        let session = McpBridgeSession::start(Arc::clone(&sink)).await.unwrap();
+        let bridge = AgentHookBridge::new("hook".into(), session.handle());
+        let env = inherited_env(&bridge);
+        let socket = env
+            .iter()
+            .find(|(k, _)| k == ENV_SOCKET_ADDR)
+            .map(|(_, v)| v.clone())
+            .expect("socket env");
+
+        // Try every inherited value as a credential.
+        for (name, value) in &env {
+            let req = BridgeRequest {
+                token: value.clone(),
+                payload: BridgePayload::ScheduleWakeup {
+                    delay_seconds: Some(60),
+                    fire_at: None,
+                    prompt: "injected".into(),
+                    reason: None,
+                },
+            };
+            let resp = send_to_bridge(&socket, &req).await.unwrap();
+            assert!(!resp.ok, "{name} from the agent env scheduled a wakeup");
+        }
+        assert_eq!(sink.0.load(Ordering::SeqCst), 0);
     }
 }

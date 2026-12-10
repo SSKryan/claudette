@@ -1,4 +1,15 @@
+import { createSubagentControlsSlice, type SubagentControlsSlice } from "./slices/subagentControlsSlice";
+import { createSubagentRunsSlice, type SubagentRunsSlice } from "./slices/subagentRunsSlice";
+import { createLiveAgentTasksSlice, type LiveAgentTasksSlice } from "./slices/liveAgentTasksSlice";
+import { createChildProcessesSlice, type ChildProcessesSlice } from "./slices/childProcessesSlice";
+import { createChildRunsSlice, type ChildRunsSlice } from "./slices/childRunsSlice";
+import { createDocumentsSlice, type DocumentsSlice } from "./slices/documentsSlice";
+import {
+  createComposerDocRefsSlice,
+  type ComposerDocRefsSlice,
+} from "./slices/composerDocRefsSlice";
 import { create } from "zustand";
+import { setRemoteRoutingResolver } from "../services/tauri/remoteRouting";
 import {
   createAgentInteractionSlice,
   type AgentApproval,
@@ -28,6 +39,7 @@ import {
   type CheckpointsSlice,
 } from "./slices/checkpointsSlice";
 import { createDiffSlice, type DiffSlice } from "./slices/diffSlice";
+import { createFactorySlice, type FactorySlice } from "./slices/factorySlice";
 import {
   createFileTreeSlice,
   type FileTreeSlice,
@@ -46,6 +58,7 @@ import {
   type RepositoriesSlice,
 } from "./slices/repositoriesSlice";
 import { createRemoteSlice, type RemoteSlice } from "./slices/remoteSlice";
+import { createRelaySlice, type RelaySlice } from "./slices/relaySlice";
 import { createScmSlice, type ScmSlice } from "./slices/scmSlice";
 import {
   createPinnedPromptsSlice,
@@ -55,6 +68,14 @@ import {
   createPendingChatPromptsSlice,
   type PendingChatPromptsSlice,
 } from "./slices/pendingChatPromptsSlice";
+import {
+  createSchedulingSlice,
+  type SchedulingSlice,
+} from "./slices/schedulingSlice";
+import {
+  createSessionDirsSlice,
+  type SessionDirsSlice,
+} from "./slices/sessionDirsSlice";
 import {
   createSettingsSlice,
   type SettingsSlice,
@@ -99,6 +120,13 @@ export type AppState = RepositoriesSlice &
   WorkspacesSlice &
   ChatSessionsSlice &
   ChatSlice &
+  SubagentControlsSlice &
+  SubagentRunsSlice &
+  LiveAgentTasksSlice &
+  ChildProcessesSlice &
+  ChildRunsSlice &
+  DocumentsSlice &
+  ComposerDocRefsSlice &
   AgentInteractionSlice &
   CheckpointsSlice &
   NotificationsSlice &
@@ -111,8 +139,12 @@ export type AppState = RepositoriesSlice &
   UiSlice &
   PinnedPromptsSlice &
   PendingChatPromptsSlice &
+  SchedulingSlice &
+  FactorySlice &
+  SessionDirsSlice &
   SettingsSlice &
   RemoteSlice &
+  RelaySlice &
   SystemSlice &
   TabOrderSlice &
   WorkspaceClaudeFlagsSlice;
@@ -122,6 +154,13 @@ export const useAppStore = create<AppState>()((...a) => ({
   ...createWorkspacesSlice(...a),
   ...createChatSessionsSlice(...a),
   ...createChatSlice(...a),
+  ...createSubagentControlsSlice(...a),
+  ...createSubagentRunsSlice(...a),
+  ...createLiveAgentTasksSlice(...a),
+  ...createChildProcessesSlice(...a),
+  ...createChildRunsSlice(...a),
+  ...createDocumentsSlice(...a),
+  ...createComposerDocRefsSlice(...a),
   ...createAgentInteractionSlice(...a),
   ...createCheckpointsSlice(...a),
   ...createNotificationsSlice(...a),
@@ -134,8 +173,12 @@ export const useAppStore = create<AppState>()((...a) => ({
   ...createUiSlice(...a),
   ...createPinnedPromptsSlice(...a),
   ...createPendingChatPromptsSlice(...a),
+  ...createSchedulingSlice(...a),
+  ...createFactorySlice(...a),
+  ...createSessionDirsSlice(...a),
   ...createSettingsSlice(...a),
   ...createRemoteSlice(...a),
+  ...createRelaySlice(...a),
   ...createSystemSlice(...a),
   ...createTabOrderSlice(...a),
   ...createWorkspaceClaudeFlagsSlice(...a),
@@ -162,6 +205,28 @@ export const selectActiveFileTabPath = (s: AppState): string | null => {
   if (!wsId) return null;
   return s.activeFileTabByWorkspace[wsId] ?? null;
 };
+
+// Let service wrappers route calls for remote workspaces / sessions to the
+// paired server without importing the store (which would be a cycle).
+setRemoteRoutingResolver({
+  connectionForWorkspace: (workspaceId) =>
+    useAppStore.getState().workspaces.find((w) => w.id === workspaceId)
+      ?.remote_connection_id ?? null,
+  connectionForSession: (sessionId) => {
+    const state = useAppStore.getState();
+    for (const [workspaceId, sessions] of Object.entries(
+      state.sessionsByWorkspace,
+    )) {
+      if (sessions.some((s) => s.id === sessionId)) {
+        return (
+          state.workspaces.find((w) => w.id === workspaceId)
+            ?.remote_connection_id ?? null
+        );
+      }
+    }
+    return null;
+  },
+});
 
 // Expose store on window in dev builds for debug_eval_js access.
 if (import.meta.env.DEV && typeof window !== "undefined") {

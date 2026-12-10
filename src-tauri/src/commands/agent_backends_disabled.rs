@@ -121,12 +121,26 @@ pub async fn launch_codex_login(_workspace_id: Option<String>) -> Result<(), Str
     Err(disabled_error())
 }
 
+#[tauri::command]
+pub async fn launch_antigravity_login(_workspace_id: Option<String>) -> Result<(), String> {
+    Err(disabled_error())
+}
+
 pub async fn resolve_backend_runtime(
     _state: &AppState,
     _backend_id: Option<&str>,
     _model: Option<&str>,
 ) -> Result<AgentBackendRuntime, String> {
     Ok(AgentBackendRuntime::default())
+}
+
+/// Usage attribution lookup. This build only resolves the default runtime
+/// (no backend id), so only the built-in Anthropic id can reach here.
+pub fn backend_kind_for_id(
+    _db: &claudette::db::Database,
+    backend_id: &str,
+) -> Option<claudette::agent_backend::AgentBackendKind> {
+    (backend_id == "anthropic").then_some(claudette::agent_backend::AgentBackendKind::Anthropic)
 }
 
 pub fn resolve_backend_request_defaults(

@@ -1,6 +1,8 @@
+mod session_startup;
+use session_startup::SessionStartup;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -66,6 +68,7 @@ pub enum AttentionKind {
 /// resolve them using the tool_use_id they already track.
 #[derive(Debug, Clone)]
 pub struct PendingPermission {
+    pub child_owned: bool,
     pub request_id: String,
     pub tool_name: String,
     /// Original tool input sent by the model — used verbatim as the base for
@@ -194,6 +197,11 @@ pub struct AgentSessionState {
     /// persistent session. A mismatch means the Claude Code process must
     /// restart so provider/base-url/auth changes take effect.
     pub session_backend_hash: String,
+    /// Per-session additional directories (`/add-dir` / `@add-dir`) baked
+    /// into the current persistent session at spawn. Any change forces a
+    /// teardown + respawn so `--add-dir` / `writableRoots` / context instructions
+    /// take effect on the next turn.
+    pub session_additional_dirs: Vec<String>,
     /// Outstanding `can_use_tool` control requests awaiting a `control_response`,
     /// keyed by tool_use_id. See [`PendingPermission`].
     pub pending_permissions: HashMap<String, PendingPermission>,
@@ -284,6 +292,35 @@ impl AgentSessionState {
         self.attention_notification_sent = false;
     }
 
+    /// Forget the background tasks of an agent process that is gone.
+    ///
+    /// Their terminal notifications can never arrive once the process that
+    /// owned them dies, so every path that drops or kills the process calls
+    /// this. A task left behind keeps the session `IdleWithBackground`, keeps
+    /// the wake loop waiting, and keeps holding the shared Claudette terminal
+    /// tab (`commands::terminal::live_agent_shell_task_id`).
+    pub fn forget_background_tasks(&mut self) {
+        self.running_background_tasks.clear();
+        self.background_task_output_paths.clear();
+        self.background_wake_active = false;
+    }
+
+    /// Answering one worker can leave another worker or the parent waiting.
+    pub fn refresh_pending_attention(&mut self) {
+        let pending = &self.pending_permissions;
+        if pending.is_empty() {
+            self.reset_attention();
+        } else {
+            self.needs_attention = true;
+            self.attention_kind =
+                Some(if pending.values().any(|p| p.tool_name == "ExitPlanMode") {
+                    AttentionKind::Plan
+                } else {
+                    AttentionKind::Ask
+                });
+        }
+    }
+
     pub fn remember_local_user_message_uuid(&mut self, uuid: String) {
         // Cap the set at 1024 entries — clear before inserting the entry that
         // would push us past the cap so the post-insert size never exceeds it.
@@ -320,140 +357,30 @@ pub struct AgentTaskTailHandle {
     pub cancel: Arc<tokio::sync::Notify>,
 }
 
-/// State of the embedded claudette-server subprocess.
+/// The in-process share server ("Share this machine").
 pub struct LocalServerState {
-    /// Handle to the running server process.
-    pub child: tokio::process::Child,
-    /// The PID captured at spawn time for reliable synchronous cleanup.
-    /// `tokio::process::Child::id()` returns `None` after the child is reaped,
-    /// so we store the PID eagerly. Only read on Unix, where `Drop` passes
-    /// it to `kill_process_sync` to send SIGTERM/SIGKILL + reap; on Windows
-    /// `child.start_kill()` alone suffices and this field is held only to
-    /// keep the struct layout consistent across platforms.
-    #[cfg_attr(windows, allow(dead_code))]
-    pub pid: u32,
-    /// The connection string printed by the server on startup.
-    pub connection_string: String,
+    /// The connection string shown in the Share modal comes from
+    /// `handle.connection_string()`: pairing tokens are single use, so it
+    /// changes after every pairing.
+    #[cfg(feature = "server")]
+    pub handle: claudette_server::ServerHandle,
+    #[cfg(feature = "server")]
+    pub host: std::sync::Arc<crate::remote_host::TauriRpcHost>,
+    /// Forwards pairing changes to the webview
+    /// (`commands::share::PAIRING_CHANGED_EVENT`). Aborted on drop.
+    #[cfg(feature = "server")]
+    pub pairing_events: tauri::async_runtime::JoinHandle<()>,
 }
 
 impl Drop for LocalServerState {
     fn drop(&mut self) {
-        // If tokio can still reach the child, check whether it already exited
-        // (e.g. crash, external kill). If so, skip the PID-based cleanup to
-        // avoid signaling a recycled PID that now belongs to another process.
-        if let Ok(Some(_status)) = self.child.try_wait() {
-            tracing::info!(target: "claudette::cleanup", "server process already exited");
-            return;
+        #[cfg(feature = "server")]
+        {
+            self.pairing_events.abort();
+            self.handle.stop();
+            self.host.detach();
         }
-        // Best-effort tokio-level kill (may fail if runtime is gone). On
-        // Windows this invokes `TerminateProcess`, which is immediate and
-        // leaves no zombie state — so the extra synchronous cleanup below
-        // is only meaningful on Unix where SIGTERM → grace → SIGKILL →
-        // `waitpid` is needed to reap the child.
-        let _ = self.child.start_kill();
-        #[cfg(unix)]
-        kill_process_sync(self.pid);
     }
-}
-
-/// Synchronously try to terminate a process and wait for it to exit.
-///
-/// On Unix, this first sends `SIGTERM` and allows a short grace period for
-/// graceful shutdown. If the process does not exit in time, it escalates to
-/// `SIGKILL` and reaps the process. This is safe to call from `Drop` impls
-/// and the `RunEvent::Exit` handler where async code cannot run. Uses raw
-/// libc calls so it does not depend on the tokio runtime.
-#[cfg(unix)]
-pub fn kill_process_sync(pid: u32) {
-    use std::time::{Duration, Instant};
-    let pid = pid as i32;
-    // A pid of 0 would signal our own process group — guard against it.
-    if pid <= 0 {
-        return;
-    }
-
-    // First try SIGTERM for a graceful shutdown.
-    // SAFETY: pid is a valid positive i32.
-    let ret = unsafe { libc::kill(pid, libc::SIGTERM) };
-    if ret != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ESRCH) {
-            tracing::info!(target: "claudette::cleanup", pid, "server process already exited");
-        } else {
-            tracing::warn!(
-                target: "claudette::cleanup",
-                pid,
-                error = %err,
-                "failed to send SIGTERM to server process"
-            );
-        }
-        return;
-    }
-
-    // Give the server up to 500ms to exit gracefully.
-    let deadline = Instant::now() + Duration::from_millis(500);
-    while Instant::now() < deadline {
-        // SAFETY: waitpid with WNOHANG is a standard POSIX call.
-        let mut status: libc::c_int = 0;
-        let ret = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-        if ret == pid {
-            tracing::info!(target: "claudette::cleanup", pid, "stopped local claudette-server");
-            return;
-        }
-        if ret == -1 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::ECHILD) {
-                // No such child — already reaped.
-                tracing::info!(target: "claudette::cleanup", pid, "stopped local claudette-server");
-                return;
-            }
-            // EINTR or other transient error — retry.
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-
-    // Graceful shutdown timed out — force kill.
-    // SAFETY: pid is a valid positive i32.
-    unsafe { libc::kill(pid, libc::SIGKILL) };
-
-    // Try to reap the process without blocking indefinitely. If it does not
-    // become waitable in time (e.g. stuck in uninterruptible sleep), give up
-    // so app shutdown cannot hang forever.
-    let reap_deadline = Instant::now() + Duration::from_millis(500);
-    while Instant::now() < reap_deadline {
-        let mut status: libc::c_int = 0;
-        // SAFETY: waitpid with WNOHANG is a standard POSIX call.
-        let ret = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-        if ret == pid {
-            tracing::warn!(target: "claudette::cleanup", pid, "force-killed local claudette-server");
-            return;
-        }
-        if ret == -1 {
-            let err = std::io::Error::last_os_error();
-            match err.raw_os_error() {
-                Some(libc::ECHILD) => {
-                    tracing::warn!(target: "claudette::cleanup", pid, "force-killed local claudette-server");
-                    return;
-                }
-                Some(libc::EINTR) => {} // Retry.
-                _ => {
-                    tracing::warn!(
-                        target: "claudette::cleanup",
-                        pid,
-                        error = %err,
-                        "sent SIGKILL to claudette-server but could not reap"
-                    );
-                    return;
-                }
-            }
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    tracing::warn!(
-        target: "claudette::cleanup",
-        pid,
-        "sent SIGKILL to claudette-server but timed out waiting to reap"
-    );
 }
 
 /// Result of running `claude --help` at startup, parsed into `ClaudeFlagDef`s.
@@ -595,6 +522,7 @@ pub struct AppState {
     /// Each value carries its owning `workspace_id` for reverse lookups
     /// (tray aggregation, notifications, worktree path resolution).
     pub agents: RwLock<HashMap<String, AgentSessionState>>,
+    pub(crate) session_startup: SessionStartup,
     /// Active PTY processes keyed by pty_id.
     pub ptys: RwLock<HashMap<u64, PtyHandle>>,
     /// Active file-tail streams for agent-owned background task terminal tabs.
@@ -630,6 +558,20 @@ pub struct AppState {
     /// to the local-aggregate token totals. `None` until the first
     /// Codex session of the app lifetime publishes its seed.
     pub codex_rate_limits: RwLock<Option<CodexRateLimitSnapshot>>,
+    /// Millis timestamp of the last successful Codex rate-limits probe
+    /// (0 = none this run). The snapshot loaded from SQLite at launch can
+    /// be days old, so the Usage panel re-probes when this is older than
+    /// the usage TTL.
+    pub codex_rate_limits_probed_at_ms: AtomicI64,
+    /// Serializes Codex rate-limit probes so concurrent Usage panel
+    /// requests share one `codex app-server` spawn instead of racing.
+    pub codex_probe_lock: tokio::sync::Mutex<()>,
+    /// In-memory credentials agent processes use to register child runs
+    /// (`claudette agent run`). Never persisted; dies with the app.
+    pub child_auth: claudette::child_run::ChildAuthRegistry,
+    /// Short-lived cache for `agy -p /usage` snapshots (`(fetched_at_ms, snapshot)`).
+    /// Avoids spawning `agy` on every composer usage poll tick.
+    pub antigravity_usage_cache: RwLock<Option<(i64, claudette::usage::UsageSnapshot)>>,
     /// SCM + env-provider + language-grammar plugin registry.
     ///
     /// Wrapped as `RwLock<Arc<PluginRegistry>>` (rather than the simpler
@@ -784,6 +726,7 @@ impl AppState {
             db_path,
             worktree_base_dir: RwLock::new(worktree_base_dir),
             agents: RwLock::new(HashMap::new()),
+            session_startup: SessionStartup::default(),
             ptys: RwLock::new(HashMap::new()),
             agent_task_tailers: RwLock::new(HashMap::new()),
             next_pty_id: AtomicU64::new(1),
@@ -795,6 +738,10 @@ impl AppState {
             next_tray_seq: AtomicU64::new(1),
             usage_cache: RwLock::new(None),
             codex_rate_limits: RwLock::new(codex_rate_limits),
+            codex_rate_limits_probed_at_ms: AtomicI64::new(0),
+            codex_probe_lock: tokio::sync::Mutex::new(()),
+            child_auth: claudette::child_run::ChildAuthRegistry::new(),
+            antigravity_usage_cache: RwLock::new(None),
             plugins: RwLock::new(Arc::new(plugins)),
             #[cfg(feature = "voice")]
             voice: Arc::new(VoiceProviderRegistry::new(
@@ -875,7 +822,7 @@ impl AppState {
 
     /// Register a blocking MCP interactive request and return the receiver the
     /// bridge handler awaits. The matching answer is delivered by
-    /// [`Self::take_mcp_reply`]; an abandoned request is cleaned up by
+    /// [`Self::take_mcp_reply_for_session`]; an abandoned request is cleaned up by
     /// [`Self::drain_mcp_replies_for_session`].
     pub async fn register_mcp_reply(
         &self,
@@ -903,9 +850,18 @@ impl AppState {
             .contains_key(tool_use_id)
     }
 
-    /// Remove and return the reply sender for `tool_use_id`, if present.
-    pub async fn take_mcp_reply(&self, tool_use_id: &str) -> Option<McpPendingReply> {
-        self.mcp_pending_replies.write().await.remove(tool_use_id)
+    /// Remove and return the reply sender for `tool_use_id` only if it
+    /// belongs to `chat_session_id`; otherwise leave it in place.
+    pub async fn take_mcp_reply_for_session(
+        &self,
+        chat_session_id: &str,
+        tool_use_id: &str,
+    ) -> Option<McpPendingReply> {
+        let mut replies = self.mcp_pending_replies.write().await;
+        if replies.get(tool_use_id)?.chat_session_id != chat_session_id {
+            return None;
+        }
+        replies.remove(tool_use_id)
     }
 
     /// Drop every pending MCP reply sender belonging to a session. Dropping the
@@ -925,93 +881,6 @@ impl AppState {
 #[cfg(unix)]
 mod tests {
     use super::*;
-
-    /// Helper: spawn a long-running `sleep` process and return its PID.
-    fn spawn_sleep() -> (tokio::process::Child, u32) {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(async {
-            let child = claudette::process::command("sleep")
-                .arg("3600")
-                .kill_on_drop(true)
-                .spawn()
-                .expect("failed to spawn sleep");
-            let pid = child.id().expect("missing pid");
-            (child, pid)
-        })
-    }
-
-    /// Returns true if the given PID is still alive.
-    fn is_alive(pid: u32) -> bool {
-        // kill(pid, 0) checks existence without sending a signal.
-        unsafe { libc::kill(pid as i32, 0) == 0 }
-    }
-
-    #[test]
-    fn kill_process_sync_terminates_running_process() {
-        let (child, pid) = spawn_sleep();
-        assert!(is_alive(pid), "process should be alive after spawn");
-
-        // Forget the tokio child so kill_on_drop doesn't interfere.
-        std::mem::forget(child);
-
-        kill_process_sync(pid);
-
-        // Give the OS a moment to update process table.
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        assert!(
-            !is_alive(pid),
-            "process should be dead after kill_process_sync"
-        );
-    }
-
-    #[test]
-    fn kill_process_sync_noop_for_dead_process() {
-        let (child, pid) = spawn_sleep();
-        std::mem::forget(child);
-
-        // Kill it once.
-        kill_process_sync(pid);
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        assert!(!is_alive(pid));
-
-        // Calling again on a dead PID should not panic.
-        kill_process_sync(pid);
-    }
-
-    #[test]
-    fn kill_process_sync_noop_for_zero_pid() {
-        // pid 0 would signal our own process group — must be a no-op.
-        kill_process_sync(0);
-    }
-
-    #[test]
-    fn local_server_state_drop_kills_child() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let (child, pid) = rt.block_on(async {
-            let child = claudette::process::command("sleep")
-                .arg("3600")
-                .kill_on_drop(true)
-                .spawn()
-                .expect("failed to spawn sleep");
-            let pid = child.id().expect("missing pid");
-            (child, pid)
-        });
-        assert!(is_alive(pid));
-
-        let state = LocalServerState {
-            child,
-            pid,
-            connection_string: String::new(),
-        };
-        // Dropping the state should kill the process.
-        drop(state);
-
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        assert!(
-            !is_alive(pid),
-            "child should be dead after LocalServerState is dropped"
-        );
-    }
 
     // ---- Regression: Plugins page hangs while env loads ---------------------
     //
@@ -1166,7 +1035,10 @@ mod create_slot_tests {
         assert!(state.is_mcp_pending("tu1").await);
 
         // The submit handler takes the sender and delivers the answer.
-        let pending = state.take_mcp_reply("tu1").await.expect("registered");
+        let pending = state
+            .take_mcp_reply_for_session("sess", "tu1")
+            .await
+            .expect("registered");
         assert_eq!(pending.chat_session_id, "sess");
         pending
             .reply
@@ -1196,7 +1068,10 @@ mod create_slot_tests {
 
         // …while an unrelated session's pending reply is untouched.
         assert!(state.is_mcp_pending("tu_other").await);
-        let pending = state.take_mcp_reply("tu_other").await.unwrap();
+        let pending = state
+            .take_mcp_reply_for_session("other", "tu_other")
+            .await
+            .unwrap();
         pending
             .reply
             .send(serde_json::json!({ "ok": true }))

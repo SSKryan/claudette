@@ -2,9 +2,9 @@
 //!
 //! This is the original 839-line `src-tauri/src/usage.rs`, moved into
 //! the lib crate so the Tauri side can compose it with other usage
-//! sources. The behavior is identical to pre-refactor: read the OAuth
-//! credentials from the platform keychain / credentials file, refresh
-//! when expiring, and call `https://api.anthropic.com/api/oauth/usage`.
+//! sources. It reads the OAuth credentials from the platform keychain /
+//! credentials file and calls `https://api.anthropic.com/api/oauth/usage`.
+//! It never refreshes or writes credentials: the `claude` CLI owns them.
 //!
 //! Requires a Pro/Max subscription token in the keychain. API-key-only
 //! installs (CLAUDE_CODE_OAUTH_TOKEN) intentionally return
@@ -37,24 +37,12 @@ pub struct OAuthCredentials {
 }
 
 // ---------------------------------------------------------------------------
-// Token refresh response
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Deserialize)]
-pub struct TokenRefreshResponse {
-    pub access_token: String,
-    #[serde(default)]
-    pub refresh_token: Option<String>,
-    #[serde(default)]
-    pub expires_in: Option<u64>,
-}
-
-// ---------------------------------------------------------------------------
 // Usage API response types (returned to frontend)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageLimit {
+    #[serde(alias = "used_percentage")]
     pub utilization: f64,
     pub resets_at: serde_json::Value,
 }
@@ -84,6 +72,150 @@ pub struct UsageData {
     pub seven_day_opus: Option<UsageLimit>,
     #[serde(default)]
     pub extra_usage: Option<ExtraUsage>,
+    /// Limit buckets the API returned that we don't model by name, such as
+    /// a per-model weekly limit (`seven_day_fable`). Sorted by key. Filled by
+    /// [`UsageData::from_api_value`]; the API itself never sends this key.
+    #[serde(default)]
+    pub other_limits: Vec<NamedUsageLimit>,
+}
+
+/// A usage limit bucket keyed by the API field it came from.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NamedUsageLimit {
+    pub key: String,
+    #[serde(flatten)]
+    pub limit: UsageLimit,
+}
+
+/// Top-level response keys handled by named [`UsageData`] fields, or
+/// parsed separately (`limits`).
+const KNOWN_USAGE_KEYS: &[&str] = &[
+    "five_hour",
+    "seven_day",
+    "seven_day_sonnet",
+    "seven_day_opus",
+    "extra_usage",
+    "other_limits",
+    "limits",
+];
+
+/// Top-level keys the API has used for the weekly Fable limit, stored under
+/// one canonical key so the same limit never shows twice. The rate-limit
+/// reset API calls the Fable limit `seven_day_overage_included`.
+const FABLE_WEEKLY_ALIASES: &[&str] = &[
+    "fable_weekly",
+    "fable_seven_day",
+    "seven_day_overage_included",
+];
+
+/// One entry of the response's `limits` array, the shape the API uses for
+/// model-scoped limits such as weekly Fable:
+/// `{"kind": "weekly_scoped", "percent": 31, "resets_at": "…",
+///   "scope": {"model": {"display_name": "Fable"}}}`.
+#[derive(Deserialize)]
+struct ScopedLimitEntry {
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    percent: Option<f64>,
+    #[serde(default)]
+    resets_at: serde_json::Value,
+    #[serde(default)]
+    scope: Option<ScopedLimitScope>,
+}
+
+#[derive(Deserialize)]
+struct ScopedLimitScope {
+    #[serde(default)]
+    model: Option<ScopedLimitModel>,
+}
+
+#[derive(Deserialize)]
+struct ScopedLimitModel {
+    #[serde(default)]
+    display_name: Option<String>,
+}
+
+/// Canonical key for a `limits` entry: `weekly_scoped` + model "Fable" ->
+/// `seven_day_fable`, `session_scoped` -> `five_hour_<model>`.
+fn scoped_limit_key(entry: &ScopedLimitEntry) -> Option<String> {
+    let model = entry
+        .scope
+        .as_ref()?
+        .model
+        .as_ref()?
+        .display_name
+        .as_deref()?
+        .trim()
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("_");
+    if model.is_empty() {
+        return None;
+    }
+    let prefix = match entry.kind.as_deref()? {
+        "weekly_scoped" => "seven_day",
+        "session_scoped" | "five_hour_scoped" => "five_hour",
+        _ => return None,
+    };
+    Some(format!("{prefix}_{model}"))
+}
+
+impl UsageData {
+    /// Parse the usage API response. Known buckets land in their named
+    /// fields. Model-scoped limits (the `limits` array, then any other
+    /// top-level value shaped like a limit, `{utilization, resets_at}`) go
+    /// in `other_limits`, so a new per-model bucket shows up without a code
+    /// change. When the same limit appears in more than one place, the
+    /// `limits` array wins.
+    pub fn from_api_value(raw: serde_json::Value) -> Result<Self, serde_json::Error> {
+        let mut data: UsageData = serde_json::from_value(raw.clone())?;
+        data.other_limits.clear();
+        let serde_json::Value::Object(map) = raw else {
+            return Ok(data);
+        };
+        let mut found: std::collections::BTreeMap<String, UsageLimit> = Default::default();
+
+        if let Some(serde_json::Value::Array(entries)) = map.get("limits") {
+            for value in entries {
+                let Ok(entry) = serde_json::from_value::<ScopedLimitEntry>(value.clone()) else {
+                    continue;
+                };
+                let (Some(key), Some(percent)) = (scoped_limit_key(&entry), entry.percent) else {
+                    continue;
+                };
+                if !percent.is_finite() {
+                    continue;
+                }
+                found.entry(key).or_insert(UsageLimit {
+                    utilization: percent,
+                    resets_at: entry.resets_at,
+                });
+            }
+        }
+
+        for (key, value) in map {
+            if KNOWN_USAGE_KEYS.contains(&key.as_str()) || value.is_null() {
+                continue;
+            }
+            let Ok(limit) = serde_json::from_value::<UsageLimit>(value) else {
+                continue;
+            };
+            let key = if FABLE_WEEKLY_ALIASES.contains(&key.as_str()) {
+                "seven_day_fable".to_string()
+            } else {
+                key
+            };
+            found.entry(key).or_insert(limit);
+        }
+
+        data.other_limits = found
+            .into_iter()
+            .map(|(key, limit)| NamedUsageLimit { key, limit })
+            .collect();
+        Ok(data)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -123,10 +255,7 @@ const USAGE_ERROR_BACKOFF_MS: u64 = 2 * 60 * 1000;
 // Constants
 // ---------------------------------------------------------------------------
 
-const TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
 const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
-const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
-const OAUTH_SCOPES: &str = "user:inference user:profile user:sessions:claude_code";
 const ANTHROPIC_BETA: &str = "oauth-2025-04-20";
 
 fn now_millis() -> u64 {
@@ -183,6 +312,12 @@ fn claude_code_user_agent() -> String {
 /// (CLAUDE_CODE_OAUTH_TOKEN) instead of keychain. The usage API requires
 /// full OAuth scopes that env-var tokens don't have.
 const ENV_AUTH_ERROR: &str = "ENV_AUTH:";
+
+/// Returned when the stored Claude Code access token has expired. Worded
+/// to stay clear of the frontend's auth-error patterns: the login is fine,
+/// the CLI just hasn't renewed it yet.
+const TOKEN_EXPIRED_ERROR: &str = "Claude Code's access token has expired. \
+     Usage updates after your next Claude Code turn renews it.";
 
 #[cfg(target_os = "macos")]
 async fn read_credentials_platform() -> Result<CredentialFile, String> {
@@ -251,49 +386,13 @@ fn http_client() -> &'static reqwest::Client {
 }
 
 // ---------------------------------------------------------------------------
-// Token refresh
-// ---------------------------------------------------------------------------
-
-async fn refresh_token(refresh_token: &str) -> Result<TokenRefreshResponse, String> {
-    let client = http_client();
-    let resp = client
-        .post(TOKEN_URL)
-        .json(&serde_json::json!({
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_token,
-            "client_id": CLIENT_ID,
-            "scope": OAUTH_SCOPES,
-        }))
-        .timeout(std::time::Duration::from_secs(15))
-        .send()
-        .await
-        .map_err(|e| format!("Token refresh request failed: {e}"))?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        let hint = if body.contains("invalid_grant") || body.contains("not found or invalid") {
-            " — Your refresh token has expired or been revoked. \
-             Run `claude auth login` in a terminal to re-authenticate."
-        } else {
-            ""
-        };
-        return Err(format!("Token refresh failed ({status}): {body}{hint}"));
-    }
-
-    resp.json()
-        .await
-        .map_err(|e| format!("Failed to parse refresh response: {e}"))
-}
-
-// ---------------------------------------------------------------------------
 // Usage API fetch
 // ---------------------------------------------------------------------------
 
-async fn fetch_usage(access_token: &str) -> Result<UsageData, String> {
+async fn fetch_usage(url: &str, access_token: &str) -> Result<UsageData, String> {
     let client = http_client();
     let resp = client
-        .get(USAGE_URL)
+        .get(url)
         .header("Authorization", format!("Bearer {access_token}"))
         .header("anthropic-beta", ANTHROPIC_BETA)
         .header("Content-Type", "application/json")
@@ -314,14 +413,17 @@ async fn fetch_usage(access_token: &str) -> Result<UsageData, String> {
         .await
         .map_err(|e| format!("Failed to read usage response: {e}"))?;
 
-    // Parse permissively: extract only the fields we care about from
-    // whatever the API returns. Unknown fields are silently ignored.
+    // Parse permissively: named buckets plus any other limit-shaped field;
+    // everything else is ignored.
     let raw: serde_json::Value =
         serde_json::from_str(&body).map_err(|e| format!("Usage API returned invalid JSON: {e}"))?;
 
-    // The response may wrap usage data in a top-level object or return it
-    // directly. Try to extract our known fields from the top-level.
-    serde_json::from_value(raw).map_err(|e| format!("Failed to parse usage data: {e}"))
+    if let serde_json::Value::Object(ref map) = raw {
+        // Key names only: enough to spot a new limit bucket the parser misses.
+        let keys: Vec<&str> = map.keys().map(String::as_str).collect();
+        tracing::debug!(target: "claudette::usage", ?keys, "usage API response keys");
+    }
+    UsageData::from_api_value(raw).map_err(|e| format!("Failed to parse usage data: {e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -330,13 +432,14 @@ async fn fetch_usage(access_token: &str) -> Result<UsageData, String> {
 
 /// Resolve an access token, trying in order:
 /// 1. In-memory cache (if token not expired)
-/// 2. Platform keychain / credentials file (with refresh if expired)
+/// 2. Platform keychain / credentials file (error if expired; see below)
 ///
 /// Note: CLAUDE_CODE_OAUTH_TOKEN env var is intentionally NOT used here.
 /// Those tokens only have `user:inference` scope and cannot access the
 /// usage API which requires full OAuth scopes.
 async fn resolve_token(
     cache: &RwLock<Option<UsageCacheEntry>>,
+    credentials: CredentialRead,
 ) -> Result<(String, Option<String>, Option<String>), String> {
     let now = now_millis();
 
@@ -354,66 +457,25 @@ async fn resolve_token(
         }
     }
 
-    // 2. If we have a cached refresh token (possibly rotated), try it first
-    //    before falling back to re-reading from keychain.
-    let cached_refresh = {
-        let cached = cache.read().await;
-        cached
-            .as_ref()
-            .filter(|e| !e.refresh_token.is_empty())
-            .map(|e| {
-                (
-                    e.refresh_token.clone(),
-                    e.subscription_type.clone(),
-                    e.rate_limit_tier.clone(),
-                )
-            })
-    };
-
-    if let Some((rt, sub_type, tier)) = cached_refresh
-        && let Ok(refreshed) = refresh_token(&rt).await
-    {
-        let new_expires = now + refreshed.expires_in.unwrap_or(3600) * 1000;
-        let new_refresh = refreshed.refresh_token.unwrap_or(rt);
-        let mut w = cache.write().await;
-        // Preserve cached usage data across token refreshes so stale-data
-        // fallback still works if the subsequent API call fails.
-        let (prev_usage, prev_fetched) = w
-            .as_ref()
-            .map(|e| (e.last_usage.clone(), e.last_usage_fetched_at))
-            .unwrap_or((None, 0));
-        *w = Some(UsageCacheEntry {
-            access_token: refreshed.access_token.clone(),
-            refresh_token: new_refresh,
-            token_expires_at: new_expires,
-            subscription_type: sub_type.clone(),
-            rate_limit_tier: tier.clone(),
-            last_usage: prev_usage,
-            last_usage_fetched_at: prev_fetched,
-        });
-        return Ok((refreshed.access_token, sub_type, tier));
+    // 2. Read from platform keychain / credentials file, if allowed.
+    if credentials == CredentialRead::CacheOnly {
+        return Err(CREDENTIALS_NOT_LOADED_ERROR.to_string());
     }
-    // Cached refresh token failed or absent — fall through to keychain.
-
-    // 3. Read from platform keychain / credentials file.
     let creds = read_credentials_platform().await?;
     let oauth = &creds.claude_ai_oauth;
 
-    let (token, rt, expires) = if oauth.expires_at <= now + 60_000 {
-        // Token expired — refresh.
-        let refreshed = refresh_token(&oauth.refresh_token).await?;
-        let new_expires = now + refreshed.expires_in.unwrap_or(3600) * 1000;
-        let new_refresh = refreshed
-            .refresh_token
-            .unwrap_or_else(|| oauth.refresh_token.clone());
-        (refreshed.access_token, new_refresh, new_expires)
-    } else {
-        (
-            oauth.access_token.clone(),
-            oauth.refresh_token.clone(),
-            oauth.expires_at,
-        )
-    };
+    // An expired token is reported, not refreshed. Claudette never writes
+    // credentials back, so refreshing here would leave the `claude` CLI
+    // holding a refresh token the server may already have rotated out,
+    // signing it out. The CLI renews the token on its next run.
+    if oauth.expires_at <= now + 60_000 {
+        return Err(TOKEN_EXPIRED_ERROR.to_string());
+    }
+    let (token, rt, expires) = (
+        oauth.access_token.clone(),
+        oauth.refresh_token.clone(),
+        oauth.expires_at,
+    );
 
     let sub_type = oauth.subscription_type.clone();
     let tier = oauth.rate_limit_tier.clone();
@@ -440,7 +502,44 @@ async fn resolve_token(
 // Public API
 // ---------------------------------------------------------------------------
 
+/// Where [`get_usage_with`] may look for the OAuth access token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialRead {
+    /// The in-memory cache, then the platform keychain / credentials file
+    /// (the desktop's own panels).
+    CacheThenPlatform,
+    /// Only a token already in the in-memory cache. Never touches the
+    /// keychain or the credentials file, so it can't raise a prompt on
+    /// the host or start a sign-in (remote callers). It is not
+    /// network-free: with a cached token and usage past its TTL it calls
+    /// the usage API, and a 401 there clears the cached token.
+    CacheOnly,
+}
+
+/// Returned by [`CredentialRead::CacheOnly`] when no token is cached yet.
+pub const CREDENTIALS_NOT_LOADED_ERROR: &str =
+    "Claude usage has not been loaded on this machine yet.";
+
 pub async fn get_usage(cache: &RwLock<Option<UsageCacheEntry>>) -> Result<ClaudeCodeUsage, String> {
+    get_usage_with(cache, CredentialRead::CacheThenPlatform).await
+}
+
+/// [`get_usage`] with an explicit credential policy. Same caching, TTLs
+/// and error backoff either way.
+pub async fn get_usage_with(
+    cache: &RwLock<Option<UsageCacheEntry>>,
+    credentials: CredentialRead,
+) -> Result<ClaudeCodeUsage, String> {
+    get_usage_from(cache, credentials, USAGE_URL).await
+}
+
+/// [`get_usage_with`] against `url`, so tests can point it at a local
+/// fake server.
+async fn get_usage_from(
+    cache: &RwLock<Option<UsageCacheEntry>>,
+    credentials: CredentialRead,
+    url: &str,
+) -> Result<ClaudeCodeUsage, String> {
     let now = now_millis();
 
     // Return cached data or respect error backoff.
@@ -464,9 +563,9 @@ pub async fn get_usage(cache: &RwLock<Option<UsageCacheEntry>>) -> Result<Claude
         }
     }
 
-    let (access_token, sub_type, tier) = resolve_token(cache).await?;
+    let (access_token, sub_type, tier) = resolve_token(cache, credentials).await?;
 
-    match fetch_usage(&access_token).await {
+    match fetch_usage(url, &access_token).await {
         Ok(usage_data) => {
             let result = ClaudeCodeUsage {
                 subscription_type: sub_type,
@@ -551,6 +650,10 @@ pub fn snapshot_from_usage(
     if let Some(ref b) = usage.usage.seven_day_opus {
         buckets.push(bucket("week_opus", "Week (Opus)", b, None));
     }
+    for named in &usage.usage.other_limits {
+        let (key, label) = other_limit_key_and_label(&named.key);
+        buckets.push(bucket(&key, &label, &named.limit, None));
+    }
 
     let source_label = usage
         .subscription_type
@@ -572,7 +675,35 @@ pub fn snapshot_from_usage(
             "Burn-rate weighted: the indicator surfaces whichever limit you'll hit first at your current pace.",
         )),
         fetched_at_ms,
-        experimental_disabled: false,
+    }
+}
+
+/// Bucket key and English label for an unmodelled API limit field:
+/// `seven_day_fable` -> (`week_fable`, `Week (Fable)`),
+/// `five_hour_fable` -> (`session_5h_fable`, `Session (5h, Fable)`).
+pub(crate) fn other_limit_key_and_label(api_key: &str) -> (String, String) {
+    fn title(part: &str) -> String {
+        part.split('_')
+            .filter(|w| !w.is_empty())
+            .map(|w| {
+                let mut c = w.chars();
+                match c.next() {
+                    Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+    if let Some(rest) = api_key.strip_prefix("seven_day_") {
+        (format!("week_{rest}"), format!("Week ({})", title(rest)))
+    } else if let Some(rest) = api_key.strip_prefix("five_hour_") {
+        (
+            format!("session_5h_{rest}"),
+            format!("Session (5h, {})", title(rest)),
+        )
+    } else {
+        (api_key.to_string(), title(api_key))
     }
 }
 
@@ -718,9 +849,105 @@ mod tests {
             "some_future_field": "whatever"
         }"#;
         let raw: serde_json::Value = serde_json::from_str(json).unwrap();
-        let data: UsageData = serde_json::from_value(raw).unwrap();
+        let data = UsageData::from_api_value(raw).unwrap();
         assert!(data.five_hour.is_some());
-        // Unknown fields are silently dropped.
+        // Limit-shaped unknown fields are kept; anything else is dropped.
+        assert_eq!(data.other_limits.len(), 1);
+        assert_eq!(data.other_limits[0].key, "seven_day_oauth_apps");
+    }
+
+    #[test]
+    fn parse_usage_keeps_unmodelled_model_buckets() {
+        let json = r#"{
+            "seven_day": {"utilization": 64.0, "resets_at": "2026-12-09T02:00:00Z"},
+            "seven_day_fable": {"utilization": 31.0, "resets_at": "2026-12-09T02:00:00Z"},
+            "seven_day_cowork": null,
+            "five_hour_fable": {"utilization": 7.0, "resets_at": null},
+            "not_a_limit": {"foo": 1},
+            "extra_usage": {"is_enabled": false}
+        }"#;
+        let raw: serde_json::Value = serde_json::from_str(json).unwrap();
+        let data = UsageData::from_api_value(raw).unwrap();
+        let keys: Vec<&str> = data.other_limits.iter().map(|l| l.key.as_str()).collect();
+        assert_eq!(keys, ["five_hour_fable", "seven_day_fable"]);
+        assert!((data.other_limits[1].limit.utilization - 31.0).abs() < f64::EPSILON);
+        assert!(data.extra_usage.is_some());
+    }
+
+    #[test]
+    fn parse_usage_reads_scoped_fable_limit_from_limits_array() {
+        // The shape Orca reads the weekly Fable limit from.
+        let json = r#"{
+            "five_hour": null,
+            "seven_day": {"utilization": 65.0, "resets_at": "2026-12-09T02:00:00Z"},
+            "seven_day_overage_included": {"utilization": 12.0, "resets_at": null},
+            "limits": [
+                {"kind": "weekly", "percent": 65},
+                {"kind": "weekly_scoped", "percent": 31.5, "resets_at": "2026-12-09T02:00:00Z",
+                 "is_active": true, "scope": {"model": {"display_name": "Fable"}}},
+                {"kind": "weekly_scoped", "percent": 4, "scope": {"model": null}},
+                {"kind": "weekly_scoped", "scope": {"model": {"display_name": "Opus"}}}
+            ]
+        }"#;
+        let raw: serde_json::Value = serde_json::from_str(json).unwrap();
+        let data = UsageData::from_api_value(raw).unwrap();
+        assert_eq!(data.other_limits.len(), 1, "{:?}", data.other_limits);
+        assert_eq!(data.other_limits[0].key, "seven_day_fable");
+        // The `limits` entry wins over the top-level alias.
+        assert!((data.other_limits[0].limit.utilization - 31.5).abs() < f64::EPSILON);
+        assert_eq!(
+            data.other_limits[0].limit.resets_at,
+            serde_json::Value::String("2026-12-09T02:00:00Z".into())
+        );
+    }
+
+    #[test]
+    fn parse_usage_maps_fable_aliases_to_one_bucket() {
+        let json = r#"{
+            "fable_weekly": {"used_percentage": 22.0, "resets_at": 1765245600},
+            "seven_day_overage_included": {"utilization": 99.0, "resets_at": null}
+        }"#;
+        let raw: serde_json::Value = serde_json::from_str(json).unwrap();
+        let data = UsageData::from_api_value(raw).unwrap();
+        assert_eq!(data.other_limits.len(), 1);
+        assert_eq!(data.other_limits[0].key, "seven_day_fable");
+        assert!((data.other_limits[0].limit.utilization - 22.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn other_limits_serialize_flat_and_old_payloads_still_parse() {
+        let data = UsageData {
+            other_limits: vec![NamedUsageLimit {
+                key: "seven_day_fable".into(),
+                limit: UsageLimit {
+                    utilization: 31.0,
+                    resets_at: serde_json::Value::String("2026-12-09T02:00:00Z".into()),
+                },
+            }],
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&data).unwrap();
+        assert_eq!(json["other_limits"][0]["key"], "seven_day_fable");
+        assert_eq!(json["other_limits"][0]["utilization"], 31.0);
+        // A payload from a release without `other_limits` still parses.
+        let old: UsageData = serde_json::from_str(r#"{"seven_day": null}"#).unwrap();
+        assert!(old.other_limits.is_empty());
+    }
+
+    #[test]
+    fn other_limit_labels() {
+        assert_eq!(
+            other_limit_key_and_label("seven_day_fable"),
+            ("week_fable".into(), "Week (Fable)".into())
+        );
+        assert_eq!(
+            other_limit_key_and_label("five_hour_fable"),
+            ("session_5h_fable".into(), "Session (5h, Fable)".into())
+        );
+        assert_eq!(
+            other_limit_key_and_label("monthly_thing"),
+            ("monthly_thing".into(), "Monthly Thing".into())
+        );
     }
 
     #[test]
@@ -730,33 +957,6 @@ mod tests {
         assert!(data.five_hour.is_none());
         assert!(data.seven_day.is_none());
         assert!(data.extra_usage.is_none());
-    }
-
-    // -- Token refresh response parsing --------------------------------------
-
-    #[test]
-    fn parse_token_refresh_response() {
-        let json = r#"{
-            "access_token": "new-tok",
-            "token_type": "bearer",
-            "expires_in": 3600,
-            "scope": "user:inference user:profile",
-            "refresh_token": "new-ref"
-        }"#;
-        let resp: TokenRefreshResponse = serde_json::from_str(json).unwrap();
-        assert_eq!(resp.access_token, "new-tok");
-        assert_eq!(resp.refresh_token.as_deref(), Some("new-ref"));
-        assert_eq!(resp.expires_in, Some(3600));
-    }
-
-    #[test]
-    fn parse_token_refresh_response_minimal() {
-        // refresh_token and expires_in may be absent.
-        let json = r#"{"access_token": "tok"}"#;
-        let resp: TokenRefreshResponse = serde_json::from_str(json).unwrap();
-        assert_eq!(resp.access_token, "tok");
-        assert_eq!(resp.refresh_token, None);
-        assert_eq!(resp.expires_in, None);
     }
 
     // -- Cache TTL (sync tests using tokio::runtime::Runtime) ----------------
@@ -870,6 +1070,110 @@ mod tests {
         assert!(result.unwrap_err().contains("temporarily unavailable"));
     }
 
+    /// A remote caller's fetch never reads the keychain or the
+    /// credentials file: with nothing cached it reports "not loaded".
+    #[test]
+    fn cache_only_never_reads_platform_credentials() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let cache = RwLock::new(None);
+        let err = rt
+            .block_on(get_usage_with(&cache, CredentialRead::CacheOnly))
+            .unwrap_err();
+        assert_eq!(err, CREDENTIALS_NOT_LOADED_ERROR);
+        assert!(rt.block_on(cache.read()).is_none());
+    }
+
+    /// A cached token with fresh usage is served the same either way.
+    #[test]
+    fn cache_only_serves_fresh_cached_usage() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let cache = make_cache_with_usage(now_millis());
+        let usage = rt
+            .block_on(get_usage_with(&cache, CredentialRead::CacheOnly))
+            .unwrap();
+        assert_eq!(usage.subscription_type.as_deref(), Some("max"));
+    }
+
+    /// A one-shot HTTP server on loopback that answers the first request
+    /// with `status` and `body`, and hands back the request it read.
+    async fn fake_usage_api(
+        status: &'static str,
+        body: &'static str,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/oauth/usage", listener.local_addr().unwrap());
+        let served = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+            }
+            let reply = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(reply.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&req).into_owned()
+        });
+        (url, served)
+    }
+
+    fn cache_with_token_and_stale_usage() -> RwLock<Option<UsageCacheEntry>> {
+        let cache = make_cache_with_usage(now_millis() - USAGE_CACHE_TTL_MS - 1_000);
+        cache.try_write().unwrap().as_mut().unwrap().access_token = "cached-token".into();
+        cache
+    }
+
+    /// Cache-only is not network-free: a cached token with stale usage
+    /// refreshes from the usage API (here a loopback fake), without
+    /// reading the keychain.
+    #[tokio::test]
+    async fn cache_only_refreshes_stale_usage_with_the_cached_token() {
+        let (url, served) = fake_usage_api(
+            "200 OK",
+            r#"{"five_hour": {"utilization": 42.0, "resets_at": "2026-04-13T17:59:59+00:00"}}"#,
+        )
+        .await;
+        let cache = cache_with_token_and_stale_usage();
+        let usage = get_usage_from(&cache, CredentialRead::CacheOnly, &url)
+            .await
+            .unwrap();
+        assert_eq!(usage.usage.five_hour.as_ref().unwrap().utilization, 42.0);
+        let request = served.await.unwrap().to_ascii_lowercase();
+        assert!(
+            request.contains("authorization: bearer cached-token"),
+            "{request}"
+        );
+        let entry = cache.read().await;
+        let entry = entry.as_ref().unwrap();
+        assert_eq!(entry.access_token, "cached-token");
+        assert!(now_millis() - entry.last_usage_fetched_at < USAGE_CACHE_TTL_MS);
+    }
+
+    /// A 401 on that refresh clears the cached token, so the next
+    /// cache-only call reports "not loaded" rather than reading the keychain.
+    #[tokio::test]
+    async fn cache_only_401_clears_the_cached_token() {
+        let (url, served) = fake_usage_api("401 Unauthorized", r#"{"error":"nope"}"#).await;
+        let cache = cache_with_token_and_stale_usage();
+        let err = get_usage_from(&cache, CredentialRead::CacheOnly, &url)
+            .await
+            .unwrap_err();
+        assert!(err.contains("401"), "{err}");
+        served.await.unwrap();
+        assert!(cache.read().await.is_none());
+        let err = get_usage_from(&cache, CredentialRead::CacheOnly, &url)
+            .await
+            .unwrap_err();
+        assert_eq!(err, CREDENTIALS_NOT_LOADED_ERROR);
+    }
+
     // -- User-Agent detection -------------------------------------------------
 
     #[test]
@@ -938,6 +1242,13 @@ mod tests {
                 seven_day_sonnet: None,
                 seven_day_opus: None,
                 extra_usage: None,
+                other_limits: vec![NamedUsageLimit {
+                    key: "seven_day_fable".into(),
+                    limit: UsageLimit {
+                        utilization: 31.0,
+                        resets_at: serde_json::Value::String("2026-05-23T00:00:00Z".into()),
+                    },
+                }],
             },
             fetched_at: 0,
         };
@@ -945,11 +1256,12 @@ mod tests {
         let snap = snapshot_from_usage(&usage, AgentBackendKind::Anthropic, 1_000);
 
         assert_eq!(snap.source_label, "Max");
-        assert_eq!(snap.buckets.len(), 2);
+        assert_eq!(snap.buckets.len(), 3);
         assert_eq!(snap.buckets[0].key, "session_5h");
+        assert_eq!(snap.buckets[2].key, "week_fable");
+        assert_eq!(snap.buckets[2].label, "Week (Fable)");
         assert!((snap.buckets[0].utilization - 0.42).abs() < 0.001);
         assert!(snap.buckets[0].is_bounded);
         assert!(!snap.buckets[0].exhausted);
-        assert!(!snap.experimental_disabled);
     }
 }

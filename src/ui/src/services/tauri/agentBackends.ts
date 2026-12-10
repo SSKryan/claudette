@@ -6,8 +6,10 @@ export type AgentBackendKind =
   | "openai_api"
   | "codex_subscription"
   | "codex_native"
+  | "antigravity"
   | "custom_anthropic"
-  | "custom_openai";
+  | "custom_openai"
+  | "custom_acp";
 
 export interface AgentBackendCapabilities {
   thinking: boolean;
@@ -32,8 +34,23 @@ export interface AgentBackendModel {
  *  - `claude_code` — the bundled Claude CLI (with `ANTHROPIC_BASE_URL` /
  *    gateway env when the backend isn't Anthropic itself).
  *  - `codex_app_server` — the Codex CLI's debug app-server.
+ *  - `antigravity_acp` — the Antigravity CLI's ACP server (`agy acp`).
+ *  - `acp` — a user-configured Agent Client Protocol (`agentclientprotocol.com`) stdio server.
  */
-export type AgentBackendRuntimeHarness = "claude_code" | "codex_app_server";
+export type AgentBackendRuntimeHarness =
+  | "claude_code"
+  | "codex_app_server"
+  | "antigravity_acp"
+  | "acp";
+
+/**
+ * Wire protocol an `openai_api` endpoint is spoken to with. Mirrors the
+ * Rust `AgentBackendApiProtocol` enum.
+ *
+ *  - `openai_responses` — `/v1/responses`, through Claudette's gateway.
+ *  - `anthropic_messages` — `/v1/messages`, by Claude Code directly.
+ */
+export type AgentBackendApiProtocol = "openai_responses" | "anthropic_messages";
 
 export interface AgentBackendConfig {
   id: string;
@@ -52,6 +69,20 @@ export interface AgentBackendConfig {
   /** User override for which runtime harness handles this backend.
    *  `undefined` means use the kind's default — see `defaultHarnessForKind`. */
   runtime_harness?: AgentBackendRuntimeHarness | null;
+  /** Model ids the user unchecked, to keep them out of the chat model
+   *  picker. Empty or absent lists every model. The Rust side omits the
+   *  key when the list is empty, so treat `undefined` and `[]` identically. */
+  hidden_models?: string[];
+  /** The user's protocol choice for the endpoint. Absent or `null` means
+   *  auto-detect. Only meaningful for `openai_api`. */
+  api_protocol?: AgentBackendApiProtocol | null;
+  /** What the backend's last probe of the endpoint found. Read-only here:
+   *  the Rust side owns it and ignores whatever the form sends back. */
+  detected_api_protocol?: AgentBackendApiProtocol | null;
+  /** Executable name or path for `custom_acp` backends (e.g. `gemini`, `goose`). */
+  command?: string | null;
+  /** Arguments passed to `command` when starting a `custom_acp` stdio server. */
+  args?: string[];
 }
 
 export interface AgentBackendListResponse {
@@ -121,6 +152,14 @@ export function launchCodexLogin(workspaceId?: string | null): Promise<void> {
   return invoke("launch_codex_login", { workspaceId: workspaceId ?? null });
 }
 
+export function launchAntigravityLogin(
+  workspaceId?: string | null,
+): Promise<void> {
+  return invoke("launch_antigravity_login", {
+    workspaceId: workspaceId ?? null,
+  });
+}
+
 /**
  * Mirror of `AgentBackendKind::default_harness` for the frontend.
  * Keep in lockstep with `src/agent_backend.rs` — a Rust-side test
@@ -139,6 +178,10 @@ export function defaultHarnessForKind(
       return "claude_code";
     case "codex_native":
       return "codex_app_server";
+    case "antigravity":
+      return "antigravity_acp";
+    case "custom_acp":
+      return "acp";
   }
 }
 
@@ -160,6 +203,10 @@ export function availableHarnessesForKind(
       return ["claude_code"];
     case "codex_native":
       return ["codex_app_server"];
+    case "antigravity":
+      return ["antigravity_acp"];
+    case "custom_acp":
+      return ["acp"];
   }
 }
 

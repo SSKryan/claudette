@@ -5,23 +5,21 @@ import {
   useEffect,
   useMemo,
   useRef,
+  useState,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
-import { ChevronDown, ChevronRight } from "lucide-react";
-import { useIsLightTheme } from "../../hooks/useIsLightTheme";
+import { useTranslation } from "react-i18next";
 import { useAppStore } from "../../stores/useAppStore";
 import {
   buildFileTree,
   flattenVisible,
   type FileTreeNode,
 } from "../../utils/buildFileTree";
-import {
-  getMaterialFileIconUrl,
-  getMaterialFolderIconUrl,
-} from "../../utils/materialIcons";
 import type { FileEntry } from "../../services/tauri";
 import type { DiffLayer } from "../../types/diff";
 import type { FileContextTarget } from "./fileContextMenu";
+import { Icon } from "../ui";
+import { fileGlyphFor, folderGlyphFor } from "./fileGlyph";
 import { InlineRenameInput } from "./InlineRenameInput";
 import {
   resolveFileTreeActivation,
@@ -29,6 +27,12 @@ import {
   statusLabel,
 } from "./fileTreeStatus";
 import styles from "./FileTree.module.css";
+
+const FILE_STATUS_KEYS = {
+  Added: "files_status_added",
+  Modified: "files_status_modified",
+  Deleted: "files_status_deleted",
+} as const;
 
 interface FileTreeProps {
   /** Workspace this tree belongs to. Drives per-workspace expansion +
@@ -53,9 +57,22 @@ interface FileTreeProps {
     newName: string,
   ) => Promise<boolean>;
   onRenameCancel: () => void;
+  /** While the Files filter is active: the folders to show expanded (the
+   *  ancestors of every match), used instead of the stored expansion. The
+   *  stored state is left alone, so clearing the filter restores it.
+   *  Folders toggled while filtering apply on top of it until the filter
+   *  changes. */
+  expandedOverride?: Record<string, boolean> | null;
 }
 
 const EMPTY_EXPANDED: Record<string, boolean> = {};
+
+/** Folders the user toggled while a filter was active, tied to the
+ *  override they were made against so a new filter starts fresh. */
+interface FilterExpansionEdits {
+  base: Record<string, boolean> | null;
+  edits: Record<string, boolean>;
+}
 
 export const FileTree = memo(function FileTree({
   workspaceId,
@@ -71,9 +88,26 @@ export const FileTree = memo(function FileTree({
   renamingPath,
   onRenameCommit,
   onRenameCancel,
+  expandedOverride = null,
 }: FileTreeProps) {
-  const expanded = useAppStore(
+  const { t } = useTranslation("modals");
+  const storedExpanded = useAppStore(
     (s) => s.allFilesExpandedDirsByWorkspace[workspaceId] ?? EMPTY_EXPANDED,
+  );
+  const [filterEdits, setFilterEdits] = useState<FilterExpansionEdits>({
+    base: null,
+    edits: EMPTY_EXPANDED,
+  });
+  const currentFilterEdits =
+    expandedOverride && filterEdits.base === expandedOverride ? filterEdits.edits : null;
+  const expanded = useMemo(
+    () =>
+      expandedOverride
+        ? currentFilterEdits
+          ? { ...expandedOverride, ...currentFilterEdits }
+          : expandedOverride
+        : storedExpanded,
+    [expandedOverride, currentFilterEdits, storedExpanded],
   );
   const selected = useAppStore(
     (s) => s.allFilesSelectedPathByWorkspace[workspaceId] ?? null,
@@ -85,13 +119,33 @@ export const FileTree = memo(function FileTree({
   // call sites read like the previous (workspace-implicit) API. Stable
   // identities across renders keep the keyboard-handler useCallback
   // memoization meaningful.
+  // While filtering, expanding or collapsing a folder changes only the
+  // filtered view, so a manual collapse wins over the override and the
+  // stored expansion is still restored when the filter clears.
+  const setFilterExpanded = useCallback(
+    (path: string, exp: boolean) =>
+      setFilterEdits((prev) => ({
+        base: expandedOverride,
+        edits: {
+          ...(prev.base === expandedOverride ? prev.edits : EMPTY_EXPANDED),
+          [path]: exp,
+        },
+      })),
+    [expandedOverride],
+  );
   const toggleDir = useCallback(
-    (path: string) => toggleDirAction(workspaceId, path),
-    [toggleDirAction, workspaceId],
+    (path: string) =>
+      expandedOverride
+        ? setFilterExpanded(path, !expanded[path])
+        : toggleDirAction(workspaceId, path),
+    [expandedOverride, expanded, setFilterExpanded, toggleDirAction, workspaceId],
   );
   const setExpanded = useCallback(
-    (path: string, exp: boolean) => setExpandedAction(workspaceId, path, exp),
-    [setExpandedAction, workspaceId],
+    (path: string, exp: boolean) =>
+      expandedOverride
+        ? setFilterExpanded(path, exp)
+        : setExpandedAction(workspaceId, path, exp),
+    [expandedOverride, setFilterExpanded, setExpandedAction, workspaceId],
   );
   const setSelected = useCallback(
     (path: string | null) => setSelectedAction(workspaceId, path),
@@ -103,9 +157,6 @@ export const FileTree = memo(function FileTree({
     () => flattenVisible(tree, expanded),
     [tree, expanded],
   );
-  // Light/dark drives which material-icon-theme variant we render for
-  // folders (and the handful of files that ship a `_light` SVG).
-  const isLight = useIsLightTheme();
 
   const containerRef = useRef<HTMLDivElement>(null);
   // Map of treeitem element refs keyed by node path. Used to programmatically
@@ -275,7 +326,7 @@ export const FileTree = memo(function FileTree({
   );
 
   if (entries.length === 0 && creatingParentPath === null) {
-    return <div className={styles.empty}>No files</div>;
+    return <div className={styles.empty}>{t("files_empty")}</div>;
   }
 
   const createParentClean =
@@ -293,14 +344,13 @@ export const FileTree = memo(function FileTree({
       className={styles.tree}
       ref={containerRef}
       role="tree"
-      aria-label="Project files"
+      aria-label={t("files_tree_aria_label")}
       onKeyDown={handleKeyDown}
     >
       {creatingParentPath !== null && createRowIndex === 0 && (
         <CreateRow
           depth={0}
           parentPath={creatingParentPath}
-          isLight={isLight}
           onCreateCommit={onCreateCommit}
           onCreateCancel={onCreateCancel}
         />
@@ -319,7 +369,6 @@ export const FileTree = memo(function FileTree({
               selected={selected === node.path}
               active={isActiveFile}
               renaming={renamingPath === node.path}
-              isLight={isLight}
               // Roving tabindex: exactly one row in the tree is in the tab
               // order at any time. Tab moves focus into the tree (or out of
               // it); arrow keys move within.
@@ -372,7 +421,6 @@ export const FileTree = memo(function FileTree({
               <CreateRow
                 depth={depth + 1}
                 parentPath={creatingParentPath}
-                isLight={isLight}
                 onCreateCommit={onCreateCommit}
                 onCreateCancel={onCreateCancel}
               />
@@ -391,7 +439,6 @@ function stripTrailingSlash(path: string): string {
 interface CreateRowProps {
   depth: number;
   parentPath: string;
-  isLight: boolean;
   onCreateCommit: (parentPath: string, name: string) => Promise<boolean>;
   onCreateCancel: () => void;
 }
@@ -399,11 +446,10 @@ interface CreateRowProps {
 function CreateRow({
   depth,
   parentPath,
-  isLight,
   onCreateCommit,
   onCreateCancel,
 }: CreateRowProps) {
-  const iconUrl = getMaterialFileIconUrl("untitled", isLight);
+  const { t } = useTranslation("modals");
   return (
     <div
       className={styles.row}
@@ -412,18 +458,11 @@ function CreateRow({
       aria-level={depth + 1}
     >
       <span className={styles.chevron} style={{ width: 12, height: 12 }} />
-      <img
-        src={iconUrl}
-        width={14}
-        height={14}
-        className={styles.icon}
-        alt=""
-        aria-hidden="true"
-      />
+      <Icon name="file" size={14} className={styles.icon} />
       <InlineRenameInput
         name="untitled"
         className={styles.renameInput}
-        ariaLabel="New file name"
+        ariaLabel={t("files_new_file_name_aria_label")}
         onCommit={(name) => onCreateCommit(parentPath, name)}
         onCancel={onCreateCancel}
       />
@@ -439,7 +478,6 @@ interface RowProps {
   active: boolean;
   renaming: boolean;
   tabbable: boolean;
-  isLight: boolean;
   rowRef: (el: HTMLDivElement | null) => void;
   onClick: () => void;
   onContextMenu: (x: number, y: number) => void;
@@ -455,22 +493,20 @@ function Row({
   active,
   renaming,
   tabbable,
-  isLight,
   rowRef,
   onClick,
   onContextMenu,
   onRenameCommit,
   onRenameCancel,
 }: RowProps) {
+  const { t } = useTranslation("modals");
   const isDir = node.kind === "dir";
-  const ChevronIcon = isDir
+  const chevronName = isDir
     ? expanded
-      ? ChevronDown
-      : ChevronRight
+      ? "chevron-down"
+      : "chevron-right"
     : null;
-  const iconUrl = isDir
-    ? getMaterialFolderIconUrl(node.name, expanded, isLight)
-    : getMaterialFileIconUrl(node.name, isLight);
+  const iconName = isDir ? folderGlyphFor(expanded) : fileGlyphFor(node.name);
   const status = node.kind === "file" ? node.git_status : null;
   const statusLayer = node.kind === "file" ? node.git_layer : null;
   const folderStatus = node.kind === "dir" ? node.folderStatus : null;
@@ -479,8 +515,8 @@ function Row({
     status == null
       ? null
       : typeof status === "string"
-        ? status
-        : `Renamed from ${status.Renamed.from}`;
+        ? t(FILE_STATUS_KEYS[status])
+        : t("files_status_renamed_from", { from: status.Renamed.from });
   const rowClassName = [
     styles.row,
     selected ? styles.rowSelected : "",
@@ -531,25 +567,18 @@ function Row({
         onContextMenu(event.clientX, event.clientY);
       }}
     >
-      {ChevronIcon ? (
-        <ChevronIcon size={12} className={styles.chevron} aria-hidden="true" />
+      {chevronName ? (
+        <Icon name={chevronName} size={12} className={styles.chevron} />
       ) : (
         // 12-px spacer keeps file rows aligned with their sibling folders.
         <span className={styles.chevron} style={{ width: 12, height: 12 }} />
       )}
-      <img
-        src={iconUrl}
-        width={14}
-        height={14}
-        className={styles.icon}
-        alt=""
-        aria-hidden="true"
-      />
+      <Icon name={iconName} size={14} className={styles.icon} />
       {renaming ? (
         <InlineRenameInput
           name={node.name}
           className={styles.renameInput}
-          ariaLabel={`Rename ${node.name}`}
+          ariaLabel={t("files_rename_aria_label", { name: node.name })}
           onCommit={onRenameCommit}
           onCancel={onRenameCancel}
         />
@@ -559,8 +588,8 @@ function Row({
       {node.kind === "dir" && node.statusCount > 0 && (
         <span
           className={styles.dirStatus}
-          title={`${node.statusCount} changed ${node.statusCount === 1 ? "file" : "files"}`}
-          aria-label={`${node.statusCount} changed ${node.statusCount === 1 ? "file" : "files"}`}
+          title={t("files_changed_count", { count: node.statusCount })}
+          aria-label={t("files_changed_count", { count: node.statusCount })}
         >
           {node.statusCount}
         </span>

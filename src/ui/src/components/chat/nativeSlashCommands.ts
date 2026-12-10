@@ -1,17 +1,31 @@
+import i18n from "../../i18n";
 import type { PluginSettingsIntent } from "../../types/plugins";
-import type { NativeSlashKind, SlashCommand } from "../../services/tauri";
+import {
+  type NativeSlashKind,
+  type SlashCommand,
+  scheduleWakeup,
+  createCronRoutine,
+  listSessionAdditionalDirs,
+  addSessionAdditionalDir,
+  removeSessionAdditionalDir,
+  clearSessionAdditionalDirs,
+} from "../../services/tauri";
 import type { PermissionLevel } from "../../stores/useAppStore";
 import { parsePluginSlashCommand } from "./pluginSlashCommand";
 import { buildModelRegistry, resolveModelSelection } from "./modelRegistry";
 import { useAppStore } from "../../stores/useAppStore";
+import { ADD_DIR_COMMAND_NAME, executeAddDirCommand } from "./addDirCommand";
+import { FACTORY_COMMAND_NAME, executeFactoryCommand } from "./factoryCommand";
 
 export type { NativeSlashKind };
 
 /** Valid section ids accepted by `/config <section>`. Mirrors the sections
- *  handled by `SettingsPage.tsx`. Unknown/empty sections fall back to `general`. */
+ *  handled by `SettingsPage.tsx`, plus `usage`, which opens the Usage panel.
+ *  Unknown/empty sections fall back to `general`. */
 export const CONFIG_SECTIONS = [
   "general",
   "models",
+  "new-chat-defaults",
   "usage",
   "appearance",
   "notifications",
@@ -24,7 +38,6 @@ export type ConfigSection = (typeof CONFIG_SECTIONS)[number];
 
 export interface NativeCommandContext {
   repoId: string | null;
-  usageInsightsEnabled: boolean;
   openPluginSettings: (intent: Partial<PluginSettingsIntent>) => void;
   /** Repository metadata for the current workspace — used by review-workflow handlers. */
   repository: { name: string; path: string } | null;
@@ -43,12 +56,28 @@ export interface NativeCommandContext {
   addLocalMessage: (text: string) => void;
   startClaudeAuthLogin: () => Promise<void>;
   startCodexLogin: () => Promise<void>;
+  startAntigravityLogin?: () => Promise<void>;
   openUsageSettingsExternal: () => void;
+  /** Open the Usage panel (all providers' subscription quotas). */
+  openUsagePanel: () => void;
   openReleaseNotes: () => void;
 
   // -- Per-workspace state read by workspace-control commands
   // (/clear, /plan, /model, /permissions, /status). --
   workspaceId: string | null;
+  /** Active chat session id (read by `/loop` and `/schedule` so a new
+   *  scheduled task is bound to the same session the user typed in). */
+  sessionId: string | null;
+  /** Open the Loops and Schedules view, optionally prefilling the
+   *  create-task modal (used by `/schedule` and `/loop` when their args
+   *  can't be turned into a concrete task on the spot). */
+  openScheduler: (prefill?: {
+    sessionId?: string;
+    prompt?: string;
+    fireAt?: string;
+    cronExpr?: string;
+    mode?: "wakeup" | "cron";
+  }) => void;
   agentStatus: string | null;
   selectedModel: string;
   selectedModelProvider: string;
@@ -74,6 +103,10 @@ export interface NativeCommandContext {
    * `list_slash_commands` returned for this workspace — do not reconstruct.
    */
   slashCommands: SlashCommand[];
+  /** Additional directories attached to the active session (`/add-dir` / `@add-dir`). */
+  additionalDirs?: string[];
+  /** Optional native OS directory picker for bare `/add-dir` / `@add-dir`. */
+  pickDirectories?: () => Promise<string[] | null>;
 }
 
 /**
@@ -331,15 +364,13 @@ const configHandler: NativeHandler = {
     const validSection = (CONFIG_SECTIONS as readonly string[]).includes(lowered)
       ? (lowered as ConfigSection)
       : "general";
-    // Respect the Usage Insights experimental gate: when the user hasn't
-    // opted in, the settings sidebar hides the Usage row, so `/config usage`
-    // should land on Experimental where the toggle lives instead of silently
-    // opening the hidden page.
-    const section =
-      validSection === "usage" && !ctx.usageInsightsEnabled
-        ? "experimental"
-        : validSection;
-    ctx.openSettings(section);
+    // Usage moved out of Settings into its own panel; keep
+    // `/config usage` working by opening that panel instead.
+    if (validSection === "usage") {
+      ctx.openUsagePanel();
+    } else {
+      ctx.openSettings(validSection);
+    }
     return { kind: "handled", canonicalName: "config" };
   },
 };
@@ -349,8 +380,7 @@ const usageHandler: NativeHandler = {
   aliases: [],
   kind: "settings_route",
   execute: (ctx) => {
-    // Mirror `/config usage` — route to Experimental when the gate is off.
-    ctx.openSettings(ctx.usageInsightsEnabled ? "usage" : "experimental");
+    ctx.openUsagePanel();
     return { kind: "handled", canonicalName: "usage" };
   },
 };
@@ -359,12 +389,20 @@ function formatCommandError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function loginTargetForProvider(providerId: string): "claude" | "codex" {
-  return providerId === "codex" ||
+function loginTargetForProvider(
+  providerId: string,
+): "claude" | "codex" | "antigravity" {
+  if (
+    providerId === "codex" ||
     providerId === "experimental-codex" ||
     providerId === "codex-subscription"
-    ? "codex"
-    : "claude";
+  ) {
+    return "codex";
+  }
+  if (providerId === "antigravity") {
+    return "antigravity";
+  }
+  return "claude";
 }
 
 const loginHandler: NativeHandler = {
@@ -374,24 +412,25 @@ const loginHandler: NativeHandler = {
   execute: async (ctx, args) => {
     const handled = { kind: "handled" as const, canonicalName: "login" };
     if (args.trim() !== "") {
-      ctx.addLocalMessage("/login: does not accept arguments. Usage: /login");
+      ctx.addLocalMessage(i18n.t("chat:slash_login_no_args"));
       return handled;
     }
     const target = loginTargetForProvider(ctx.selectedModelProvider);
     try {
       if (target === "codex") {
         await ctx.startCodexLogin();
-        ctx.addLocalMessage(
-          "Codex sign-in opened. Complete the browser flow, then retry the turn.",
-        );
+        ctx.addLocalMessage(i18n.t("chat:slash_login_codex_opened"));
+      } else if (target === "antigravity" && ctx.startAntigravityLogin) {
+        await ctx.startAntigravityLogin();
+        ctx.addLocalMessage(i18n.t("chat:slash_login_antigravity_opened"));
       } else {
         await ctx.startClaudeAuthLogin();
-        ctx.addLocalMessage(
-          "Claude Code sign-in opened. Complete the browser flow, then retry the turn.",
-        );
+        ctx.addLocalMessage(i18n.t("chat:slash_login_claude_opened"));
       }
     } catch (error) {
-      ctx.addLocalMessage(`/login failed: ${formatCommandError(error)}`);
+      ctx.addLocalMessage(
+        i18n.t("chat:slash_login_failed", { error: formatCommandError(error) }),
+      );
     }
     return handled;
   },
@@ -402,16 +441,10 @@ const extraUsageHandler: NativeHandler = {
   aliases: [],
   kind: "settings_route",
   execute: (ctx) => {
-    if (!ctx.usageInsightsEnabled) {
-      // Gate off: do not surface the hidden panel and do not launch claude.ai.
-      // Send the user to Experimental where they can opt in first.
-      ctx.openSettings("experimental");
-      return { kind: "handled", canonicalName: "extra-usage" };
-    }
-    // Reuse the in-app usage panel (which shows extra-usage status and a
+    // Open the in-app Usage panel (which shows extra-usage status and a
     // Manage/Enable link) and deep-link to claude.ai settings so the user can
     // toggle extra usage immediately in either state.
-    ctx.openSettings("usage");
+    ctx.openUsagePanel();
     ctx.openUsageSettingsExternal();
     return { kind: "handled", canonicalName: "extra-usage" };
   },
@@ -429,7 +462,9 @@ const releaseNotesHandler: NativeHandler = {
 
 /** Format the text shown by `/version`. Exported for testing. */
 export function formatVersionMessage(version: string | null): string {
-  return `Claudette v${version ?? "unknown"}`;
+  return i18n.t("chat:slash_version", {
+    version: version ?? i18n.t("chat:slash_version_unknown"),
+  });
 }
 
 const versionHandler: NativeHandler = {
@@ -449,7 +484,7 @@ function isPermissionLevel(value: string): value is PermissionLevel {
 }
 
 function formatOnOff(enabled: boolean): string {
-  return enabled ? "on" : "off";
+  return enabled ? i18n.t("chat:overflow_on") : i18n.t("chat:overflow_off");
 }
 
 const clearHandler: NativeHandler = {
@@ -459,20 +494,22 @@ const clearHandler: NativeHandler = {
   execute: async (ctx, args) => {
     const handled = { kind: "handled" as const, canonicalName: "clear" };
     if (!ctx.workspaceId) {
-      ctx.addLocalMessage("/clear: no active workspace");
+      ctx.addLocalMessage(i18n.t("chat:slash_no_workspace", { command: "/clear" }));
       return handled;
     }
     if (args.trim() !== "") {
-      ctx.addLocalMessage("/clear: does not accept arguments. Usage: /clear");
+      ctx.addLocalMessage(i18n.t("chat:slash_no_args", { command: "/clear" }));
       return handled;
     }
     try {
       // Chat history only — file restore is available from the rollback modal
       // when the user explicitly wants it.
       await ctx.clearConversation(false);
-      ctx.addLocalMessage("Conversation cleared.");
+      ctx.addLocalMessage(i18n.t("chat:slash_clear_done"));
     } catch (error) {
-      ctx.addLocalMessage(`/clear failed: ${String(error)}`);
+      ctx.addLocalMessage(
+        i18n.t("chat:slash_failed", { command: "/clear", error: String(error) }),
+      );
     }
     return handled;
   },
@@ -484,11 +521,11 @@ const compactHandler: NativeHandler = {
   kind: "harness_action",
   execute: (ctx, args) => {
     if (!ctx.workspaceId) {
-      ctx.addLocalMessage("/compact: no active workspace");
+      ctx.addLocalMessage(i18n.t("chat:slash_no_workspace", { command: "/compact" }));
       return { kind: "handled" as const, canonicalName: "compact" };
     }
     if (args.trim() !== "") {
-      ctx.addLocalMessage("/compact: does not accept arguments. Usage: /compact");
+      ctx.addLocalMessage(i18n.t("chat:slash_no_args", { command: "/compact" }));
       return { kind: "handled" as const, canonicalName: "compact" };
     }
     return {
@@ -506,31 +543,31 @@ const planHandler: NativeHandler = {
   execute: async (ctx, args) => {
     const handled = { kind: "handled" as const, canonicalName: "plan" };
     if (!ctx.workspaceId) {
-      ctx.addLocalMessage("/plan: no active workspace");
+      ctx.addLocalMessage(i18n.t("chat:slash_no_workspace", { command: "/plan" }));
       return handled;
     }
     const arg = args.trim().toLowerCase();
     if (arg === "" || arg === "toggle") {
       const next = !ctx.planMode;
       ctx.setPlanMode(next);
-      ctx.addLocalMessage(`Plan mode ${formatOnOff(next)}.`);
+      ctx.addLocalMessage(
+        i18n.t("chat:slash_plan_mode_toggled", { state: formatOnOff(next) }),
+      );
       return handled;
     }
     if (arg === "on") {
       ctx.setPlanMode(true);
-      ctx.addLocalMessage("Plan mode enabled.");
+      ctx.addLocalMessage(i18n.t("chat:slash_plan_enabled"));
       return handled;
     }
     if (arg === "off") {
       ctx.setPlanMode(false);
-      ctx.addLocalMessage("Plan mode disabled.");
+      ctx.addLocalMessage(i18n.t("chat:slash_plan_disabled"));
       return handled;
     }
     if (arg === "open") {
       if (!ctx.planFilePath) {
-        ctx.addLocalMessage(
-          "/plan open: no plan file found for this workspace. Enable plan mode and run a turn to produce one.",
-        );
+        ctx.addLocalMessage(i18n.t("chat:slash_plan_open_no_file"));
         return handled;
       }
       try {
@@ -539,16 +576,16 @@ const planHandler: NativeHandler = {
         // fences inside the plan instead of collapsing it into one paragraph.
         // The path line is rendered as italic muted metadata above the body.
         ctx.addLocalMessage(
-          `_Plan file — \`${ctx.planFilePath}\`_\n\n${content}`,
+          `${i18n.t("chat:slash_plan_file_header", { path: ctx.planFilePath })}\n\n${content}`,
         );
       } catch (error) {
-        ctx.addLocalMessage(`/plan open failed: ${String(error)}`);
+        ctx.addLocalMessage(
+          i18n.t("chat:slash_failed", { command: "/plan open", error: String(error) }),
+        );
       }
       return handled;
     }
-    ctx.addLocalMessage(
-      "/plan: unknown argument. Usage: /plan [on|off|toggle|open]",
-    );
+    ctx.addLocalMessage(i18n.t("chat:slash_plan_unknown_arg"));
     return handled;
   },
 };
@@ -560,16 +597,17 @@ const modelHandler: NativeHandler = {
   execute: async (ctx, args) => {
     const handled = { kind: "handled" as const, canonicalName: "model" };
     if (!ctx.workspaceId) {
-      ctx.addLocalMessage("/model: no active workspace");
+      ctx.addLocalMessage(i18n.t("chat:slash_no_workspace", { command: "/model" }));
       return handled;
     }
     const { disable1mContext } = useAppStore.getState();
-    const { alternativeBackendsEnabled, codexEnabled, agentBackends } =
+    const { alternativeBackendsEnabled, codexEnabled, antigravityEnabled, agentBackends } =
       useAppStore.getState();
     const registry = buildModelRegistry(
       alternativeBackendsEnabled,
       agentBackends,
       codexEnabled,
+      antigravityEnabled,
     );
     const available = disable1mContext
       ? registry.filter((m) => m.contextWindowTokens < 1_000_000)
@@ -583,26 +621,37 @@ const modelHandler: NativeHandler = {
         const id = m.providerQualifiedId ?? m.id;
         return ` ${marker} ${id} — ${m.label}`;
       }).join("\n");
-      ctx.addLocalMessage(`Current model: ${ctx.selectedModel}\n${lines}`);
+      ctx.addLocalMessage(
+        `${i18n.t("chat:slash_model_current", { model: ctx.selectedModel })}\n${lines}`,
+      );
       return handled;
     }
     const match = resolveModelSelection(available, arg);
     if (!match) {
       ctx.addLocalMessage(
-        `/model: unknown model "${arg}". Valid options: ${modelIds.join(", ")}`,
+        i18n.t("chat:slash_model_unknown", {
+          model: arg,
+          options: modelIds.join(", "),
+        }),
       );
       return handled;
     }
     const provider = match.providerId ?? "anthropic";
     if (match.id === ctx.selectedModel && provider === ctx.selectedModelProvider) {
-      ctx.addLocalMessage(`Model is already ${match.id}.`);
+      ctx.addLocalMessage(i18n.t("chat:slash_model_already", { model: match.id }));
       return handled;
     }
     try {
       await ctx.setSelectedModel(match.id, provider);
-      ctx.addLocalMessage(`Model set to ${match.providerQualifiedId ?? match.id}.`);
+      ctx.addLocalMessage(
+        i18n.t("chat:slash_model_set", {
+          model: match.providerQualifiedId ?? match.id,
+        }),
+      );
     } catch (error) {
-      ctx.addLocalMessage(`/model failed: ${String(error)}`);
+      ctx.addLocalMessage(
+        i18n.t("chat:slash_failed", { command: "/model", error: String(error) }),
+      );
     }
     return handled;
   },
@@ -618,31 +667,41 @@ const permissionsHandler: NativeHandler = {
       canonicalName: "permissions",
     };
     if (!ctx.workspaceId) {
-      ctx.addLocalMessage("/permissions: no active workspace");
+      ctx.addLocalMessage(
+        i18n.t("chat:slash_no_workspace", { command: "/permissions" }),
+      );
       return handled;
     }
     const arg = args.trim().toLowerCase();
     if (arg === "") {
       ctx.addLocalMessage(
-        `Permission mode: ${ctx.permissionLevel}. Options: ${PERMISSION_MODES.join(", ")}`,
+        i18n.t("chat:slash_permissions_current", {
+          mode: ctx.permissionLevel,
+          options: PERMISSION_MODES.join(", "),
+        }),
       );
       return handled;
     }
     if (!isPermissionLevel(arg)) {
       ctx.addLocalMessage(
-        `/permissions: unknown mode "${args.trim()}". Valid options: ${PERMISSION_MODES.join(", ")}`,
+        i18n.t("chat:slash_permissions_unknown", {
+          mode: args.trim(),
+          options: PERMISSION_MODES.join(", "),
+        }),
       );
       return handled;
     }
     if (arg === ctx.permissionLevel) {
-      ctx.addLocalMessage(`Permission mode is already ${arg}.`);
+      ctx.addLocalMessage(i18n.t("chat:slash_permissions_already", { mode: arg }));
       return handled;
     }
     try {
       await ctx.setPermissionLevel(arg);
-      ctx.addLocalMessage(`Permission mode set to ${arg}.`);
+      ctx.addLocalMessage(i18n.t("chat:slash_permissions_set", { mode: arg }));
     } catch (error) {
-      ctx.addLocalMessage(`/permissions failed: ${String(error)}`);
+      ctx.addLocalMessage(
+        i18n.t("chat:slash_failed", { command: "/permissions", error: String(error) }),
+      );
     }
     return handled;
   },
@@ -702,6 +761,198 @@ const initHandler: NativeHandler = {
   },
 };
 
+/** Map a friendly interval token (e.g. `5m`, `1h`, `1d`) to a standard
+ *  5-field cron expression. Returns `null` for sub-minute or odd intervals
+ *  that cron can't represent cleanly. */
+function intervalToCron(token: string): string | null {
+  const m = /^(\d+)(s|m|h|d)$/i.exec(token.trim());
+  if (!m) return null;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const unit = m[2].toLowerCase();
+  if (unit === "s") return null; // sub-minute — cron can't express
+  if (unit === "m") {
+    if (n >= 60) return null;
+    if (60 % n !== 0) return null; // odd intervals don't tile the hour
+    return `*/${n} * * * *`;
+  }
+  if (unit === "h") {
+    if (n >= 24) return null;
+    if (24 % n !== 0) return null;
+    return n === 1 ? `0 * * * *` : `0 */${n} * * *`;
+  }
+  // unit === "d"
+  if (n !== 1) return null;
+  return `0 0 * * *`;
+}
+
+const loopUsage = () => i18n.t("chat:slash_loop_usage");
+
+const loopHandler: NativeHandler = {
+  name: "loop",
+  aliases: [],
+  kind: "local_action",
+  execute: async (ctx, args) => {
+    const handled = { kind: "handled" as const, canonicalName: "loop" };
+    if (!ctx.workspaceId || !ctx.sessionId) {
+      ctx.addLocalMessage(i18n.t("chat:slash_no_workspace", { command: "/loop" }));
+      return handled;
+    }
+    const tokens = args.trim().split(/\s+/);
+    if (tokens.length === 0 || tokens[0] === "") {
+      ctx.addLocalMessage(loopUsage());
+      return handled;
+    }
+    const cronExpr = intervalToCron(tokens[0]);
+    const prompt = tokens.slice(1).join(" ").trim();
+    if (!cronExpr) {
+      // Interval can't be expressed as cron — open the create dialog in cron
+      // mode so the user can write the expression directly.
+      ctx.openScheduler({
+        sessionId: ctx.sessionId,
+        prompt: prompt || undefined,
+        mode: "cron",
+      });
+      ctx.addLocalMessage(loopUsage());
+      return handled;
+    }
+    if (!prompt) {
+      ctx.addLocalMessage(loopUsage());
+      return handled;
+    }
+    try {
+      // Pin the toolbar's current backend + model on the row so the cron
+      // fires on the runtime the user picked, not on whatever happens to
+      // be the global default at fire time. The host-side command now
+      // also writes a System chat message announcing the schedule (one
+      // persisted note for all 3 backends — no per-backend wiring here).
+      await createCronRoutine({
+        sessionId: ctx.sessionId,
+        cronExpr,
+        prompt,
+        recurring: true,
+        backendId: ctx.selectedModelProvider || undefined,
+        model: ctx.selectedModel || undefined,
+      });
+    } catch (e) {
+      ctx.addLocalMessage(
+        i18n.t("chat:slash_failed", { command: "/loop", error: String(e) }),
+      );
+    }
+    return handled;
+  },
+};
+
+const SCHEDULE_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const SCHEDULE_DATETIME_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2})?$/;
+const SCHEDULE_TIME_RE = /^\d{2}:\d{2}(:\d{2})?$/;
+
+/**
+ * Parse a leading schedule time from the args tokens, in **local** time.
+ *
+ * Accepts `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM[:SS]`, or a date and time as two
+ * whitespace-separated tokens (`YYYY-MM-DD HH:MM[:SS]`). Returns the resolved
+ * `Date` plus how many tokens it consumed, or `null` when the first token
+ * isn't a date.
+ *
+ * Built from components via `new Date(y, mo-1, d, h, mi, s)` rather than
+ * `new Date(string)` on purpose: a bare `YYYY-MM-DD` string parses as UTC
+ * midnight (wrong local day in most zones), and the space-separated form isn't
+ * reliably supported across JS engines / WebViews.
+ */
+function parseLeadingSchedule(
+  tokens: string[],
+): { date: Date; consumed: number } | null {
+  const first = tokens[0] ?? "";
+  let datePart: string;
+  let timePart = "";
+  let consumed: number;
+  if (SCHEDULE_DATETIME_RE.test(first)) {
+    const [d, t] = first.split(/[T ]/);
+    datePart = d;
+    timePart = t;
+    consumed = 1;
+  } else if (SCHEDULE_DATE_RE.test(first)) {
+    datePart = first;
+    consumed = 1;
+    // A bare time as the next token completes the timestamp ("2026-06-01 09:00").
+    if (tokens[1] && SCHEDULE_TIME_RE.test(tokens[1])) {
+      timePart = tokens[1];
+      consumed = 2;
+    }
+  } else {
+    return null;
+  }
+  const [y, mo, da] = datePart.split("-").map(Number);
+  let h = 0;
+  let mi = 0;
+  let s = 0;
+  if (timePart) {
+    const [th, tm, ts] = timePart.split(":").map(Number);
+    h = th;
+    mi = tm;
+    s = ts ?? 0;
+  }
+  const date = new Date(y, mo - 1, da, h, mi, s, 0);
+  if (Number.isNaN(date.getTime())) return null;
+  return { date, consumed };
+}
+
+const scheduleHandler: NativeHandler = {
+  name: "schedule",
+  aliases: [],
+  kind: "local_action",
+  execute: async (ctx, args) => {
+    const handled = { kind: "handled" as const, canonicalName: "schedule" };
+    const trimmed = args.trim();
+    if (!trimmed) {
+      // No args — open the create dialog (one-shot/wakeup by default).
+      ctx.openScheduler({ sessionId: ctx.sessionId ?? undefined, mode: "wakeup" });
+      return handled;
+    }
+    const tokens = trimmed.split(/\s+/);
+    const parsed = parseLeadingSchedule(tokens);
+    if (parsed) {
+      const rest = tokens.slice(parsed.consumed).join(" ").trim();
+      if (ctx.sessionId && rest) {
+        // Inline schedule: known time, known prompt, known session — fire the
+        // wakeup directly. Pin the toolbar's backend + model so the wakeup
+        // fires on the runtime the user picked. Confirmation message is
+        // persisted by the host command (one path for all 3 backends).
+        try {
+          await scheduleWakeup({
+            sessionId: ctx.sessionId,
+            fireAt: parsed.date.toISOString(),
+            prompt: rest,
+            backendId: ctx.selectedModelProvider || undefined,
+            model: ctx.selectedModel || undefined,
+          });
+        } catch (e) {
+          ctx.addLocalMessage(
+            i18n.t("chat:slash_failed", { command: "/schedule", error: String(e) }),
+          );
+        }
+        return handled;
+      }
+      // Time parsed but missing prompt or session — open the dialog prefilled.
+      ctx.openScheduler({
+        sessionId: ctx.sessionId ?? undefined,
+        mode: "wakeup",
+        prompt: rest || undefined,
+        fireAt: parsed.date.toISOString(),
+      });
+      return handled;
+    }
+    // No leading timestamp — treat all of args as the prompt.
+    ctx.openScheduler({
+      sessionId: ctx.sessionId ?? undefined,
+      mode: "wakeup",
+      prompt: trimmed,
+    });
+    return handled;
+  },
+};
+
 function formatCommandLine(
   cmd: SlashCommand,
   shadowedAliases: ReadonlySet<string>,
@@ -725,7 +976,7 @@ function formatCommandLine(
   );
   const aliasPart =
     visibleAliases.length > 0
-      ? `  (alias: ${visibleAliases.map((a) => `/${a}`).join(", ")})`
+      ? `  (${i18n.t("chat:slash_help_alias", { aliases: visibleAliases.map((a) => `/${a}`).join(", ") })})`
       : "";
   const desc = cmd.description.trim().length > 0 ? ` — ${cmd.description}` : "";
   return `- ${head}${aliasPart}${desc}`;
@@ -785,16 +1036,16 @@ export function formatHelpMessage(commands: SlashCommand[]): string {
   const kindOrder: Array<{ kind: NativeSlashKind; heading: string }> = [
     {
       kind: "local_action",
-      heading: "_Actions (stay local, do not contact the agent)_",
+      heading: `_${i18n.t("chat:slash_help_actions")}_`,
     },
-    { kind: "settings_route", heading: "_Settings shortcuts_" },
+    { kind: "settings_route", heading: `_${i18n.t("chat:slash_help_settings")}_` },
     {
       kind: "harness_action",
-      heading: "_Agent actions (dispatched per backend)_",
+      heading: `_${i18n.t("chat:slash_help_agent_actions")}_`,
     },
     {
       kind: "prompt_expansion",
-      heading: "_Prompt expansions (seed a prompt, then send to the agent)_",
+      heading: `_${i18n.t("chat:slash_help_prompt_expansions")}_`,
     },
   ];
 
@@ -811,13 +1062,13 @@ export function formatHelpMessage(commands: SlashCommand[]): string {
     while (nativeLines.length > 0 && nativeLines[nativeLines.length - 1] === "") {
       nativeLines.pop();
     }
-    sections.push(["**Native commands**", "", ...nativeLines].join("\n"));
+    sections.push([`**${i18n.t("chat:slash_help_native")}**`, "", ...nativeLines].join("\n"));
   }
 
   const sourceOrder: Array<{ key: "project" | "user" | "plugin"; heading: string }> = [
-    { key: "project", heading: "**Project commands**" },
-    { key: "user", heading: "**User commands**" },
-    { key: "plugin", heading: "**Plugin commands**" },
+    { key: "project", heading: `**${i18n.t("chat:slash_help_project")}**` },
+    { key: "user", heading: `**${i18n.t("chat:slash_help_user")}**` },
+    { key: "plugin", heading: `**${i18n.t("chat:slash_help_plugin")}**` },
   ];
 
   for (const { key, heading } of sourceOrder) {
@@ -828,7 +1079,7 @@ export function formatHelpMessage(commands: SlashCommand[]): string {
   }
 
   if (sections.length === 0) {
-    return "No slash commands are registered.";
+    return i18n.t("chat:slash_help_none");
   }
 
   return sections.join("\n\n");
@@ -851,26 +1102,67 @@ const statusHandler: NativeHandler = {
   execute: (ctx) => {
     const handled = { kind: "handled" as const, canonicalName: "status" };
     if (!ctx.workspaceId) {
-      ctx.addLocalMessage("/status: no active workspace");
+      ctx.addLocalMessage(i18n.t("chat:slash_no_workspace", { command: "/status" }));
       return handled;
     }
-    const repo = ctx.repository?.name ?? "(unknown repo)";
-    const branch = ctx.workspace?.branch ?? "(no branch)";
-    const agent = ctx.agentStatus ?? "(unknown)";
+    const repo = ctx.repository?.name ?? i18n.t("chat:slash_status_unknown_repo");
+    const branch = ctx.workspace?.branch ?? i18n.t("chat:slash_status_no_branch");
+    const agent = ctx.agentStatus ?? i18n.t("chat:slash_status_unknown");
     const lines = [
-      `Repo: ${repo}`,
-      `Branch: ${branch}`,
-      `Agent: ${agent}`,
-      `Model: ${ctx.selectedModel}`,
-      `Permission: ${ctx.permissionLevel}`,
-      `Plan mode: ${formatOnOff(ctx.planMode)}`,
-      `Fast: ${formatOnOff(ctx.fastMode)}`,
-      `Thinking: ${formatOnOff(ctx.thinkingEnabled)}`,
-      `Chrome: ${formatOnOff(ctx.chromeEnabled)}`,
-      `Effort: ${ctx.effortLevel}`,
+      i18n.t("chat:slash_status_repo", { value: repo }),
+      i18n.t("chat:slash_status_branch", { value: branch }),
+      i18n.t("chat:slash_status_agent", { value: agent }),
+      i18n.t("chat:slash_status_model", { value: ctx.selectedModel }),
+      i18n.t("chat:slash_status_permission", { value: ctx.permissionLevel }),
+      i18n.t("chat:slash_status_plan_mode", { value: formatOnOff(ctx.planMode) }),
+      i18n.t("chat:slash_status_fast", { value: formatOnOff(ctx.fastMode) }),
+      i18n.t("chat:slash_status_thinking", { value: formatOnOff(ctx.thinkingEnabled) }),
+      i18n.t("chat:slash_status_chrome", { value: formatOnOff(ctx.chromeEnabled) }),
+      i18n.t("chat:slash_status_effort", { value: ctx.effortLevel }),
     ];
+    if (ctx.additionalDirs && ctx.additionalDirs.length > 0) {
+      lines.push(
+        i18n.t("chat:slash_status_additional_dirs", {
+          value: ctx.additionalDirs.join(", "),
+        }),
+      );
+    }
     ctx.addLocalMessage(lines.join("\n"));
     return handled;
+  },
+};
+
+const addDirHandler: NativeHandler = {
+  name: ADD_DIR_COMMAND_NAME,
+  aliases: [],
+  kind: "local_action",
+  execute: async (ctx, args) => {
+    await executeAddDirCommand(args, {
+      sessionId: ctx.sessionId,
+      listDirs: listSessionAdditionalDirs,
+      addDir: addSessionAdditionalDir,
+      removeDir: removeSessionAdditionalDir,
+      clearDirs: clearSessionAdditionalDirs,
+      setSessionDirs: (sid, dirs) =>
+        useAppStore.getState().setSessionAdditionalDirs(sid, dirs),
+      addLocalMessage: ctx.addLocalMessage,
+      pickDirectories: ctx.pickDirectories,
+    });
+    return { kind: "handled", canonicalName: ADD_DIR_COMMAND_NAME };
+  },
+};
+
+const factoryHandler: NativeHandler = {
+  name: FACTORY_COMMAND_NAME,
+  aliases: [],
+  kind: "local_action",
+  execute: async (ctx, args) => {
+    await executeFactoryCommand(args, {
+      sessionId: ctx.sessionId,
+      workspaceId: ctx.workspaceId,
+      addLocalMessage: ctx.addLocalMessage,
+    });
+    return { kind: "handled" as const, canonicalName: FACTORY_COMMAND_NAME };
   },
 };
 
@@ -894,6 +1186,10 @@ export const NATIVE_HANDLERS: NativeHandler[] = [
   statusHandler,
   helpHandler,
   initHandler,
+  loopHandler,
+  scheduleHandler,
+  addDirHandler,
+  factoryHandler,
 ];
 
 /** Resolve a slash command token (no leading `/`) against the native handler table. */

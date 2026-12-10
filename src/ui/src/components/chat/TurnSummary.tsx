@@ -1,48 +1,30 @@
 import { useId, useMemo } from "react";
-import { Plug2 } from "lucide-react";
+import { useTranslation } from "react-i18next";
+import { Icon } from "../ui";
 import type { CompletedTurn, ToolActivity } from "../../stores/useAppStore";
 import type { TaskTrackerResult } from "../../hooks/useTaskTracker";
 import styles from "./ChatPanel.module.css";
+import groupStyles from "./ToolCallGroup.module.css";
 import { TurnFooter } from "./TurnFooter";
 import { TaskProgressBar } from "./TaskProgressBar";
 import { activityMatchesSearch } from "./agentToolCallRendering";
-import { toolColor } from "./chatHelpers";
 import { AgentToolCallGroup } from "./AgentToolCallGroup";
 import { WorkflowCard } from "./WorkflowCard";
 import { ToolActivityRow } from "./ToolActivityRow";
-import { isAgentActivity, isWorkflowActivity } from "./toolActivityGroups";
+import {
+  isAgentActivity,
+  isWorkflowActivity,
+  toolBreakdown,
+  type ToolActivityDisplayGroup,
+} from "./toolActivityGroups";
+import { AgentRollupGroup } from "./AgentActivityGroups";
+import { DisclosureHeader } from "./DisclosureHeader";
 import { TurnEditSummaryCard } from "./EditChangeSummary";
 import {
   type EditPreviewLine,
   type EditSummary,
   summarizeTurnEdits,
 } from "./editActivitySummary";
-
-/// Split the leading "Agent" / "Skill" / "Workflow" prefix on a turn label
-/// into a colored span so the finalized summary matches the accent color
-/// used while the turn was still running. Handles three label shapes:
-///   • bare  — "Agent" / "Skill" / "Workflow"
-///   • prefixed — "Agent <description>" / "Workflow <name>"
-///   • anything else — rendered untouched
-/// Kept inline rather than promoted to a helper module — the only
-/// other consumer of `toolColor` already lives in TurnSummary.
-const COLORED_PREFIX = /^(Agent|Skill|Workflow)(?:\s+(.+))?$/;
-function renderTurnLabel(label: string) {
-  const match = COLORED_PREFIX.exec(label);
-  if (!match) return label;
-  const [, tool, rest] = match;
-  return (
-    <>
-      <span style={{ color: toolColor(tool) }}>{tool}</span>
-      {rest != null && (
-        <>
-          {" "}
-          {rest}
-        </>
-      )}
-    </>
-  );
-}
 
 /**
  * Render a single completed turn summary (collapsible tool call list).
@@ -62,6 +44,8 @@ export function TurnSummary({
   label,
   inline = false,
   mcp = false,
+  kind,
+  sessionId,
   editSummaryFallback,
   onLoadEditPreview,
   onOpenEditFile,
@@ -90,6 +74,13 @@ export function TurnSummary({
   /** MCP group: prefix the header with the Plug2 icon and render the
    *  contained rows with their `mcp__<server>__` prefix stripped. */
   mcp?: boolean;
+  /** Display-group kind from `groupToolActivitiesForDisplay`. Agent and
+   *  agent-rollup groups own their header, so this card forwards its
+   *  collapse state to them instead of wrapping them in a second chevron. */
+  kind?: ToolActivityDisplayGroup["kind"];
+  /** Needed by agent rollups, whose member agents persist their own
+   *  collapse state per session. */
+  sessionId?: string;
   /** Rescue summary used only when activity-derived edits return null —
    *  typically the workspace-diff summary for the latest turn, where the
    *  agent's tools couldn't be parsed (Bash heredoc, MCP write tool, etc.).
@@ -102,6 +93,7 @@ export function TurnSummary({
    *  same action the FILES tree uses, NOT the diff viewer. */
   onOpenEditFile?: (filePath: string) => void;
 }) {
+  const { t } = useTranslation("chat");
   const visibleActivities = activities ?? turn.activities;
   const hasElapsed = typeof turn.durationMs === "number" && turn.durationMs > 0;
   const hasTokens =
@@ -133,6 +125,10 @@ export function TurnSummary({
       activityMatchesSearch(activity, searchQuery, worktreePath),
     );
   const isExpanded = inline || !collapsed || queryHasMatch;
+  const breakdown = useMemo(
+    () => toolBreakdown(visibleActivities),
+    [visibleActivities],
+  );
 
   // In grouped mode a workflow is always a group of exactly one activity
   // (`groupToolActivitiesForDisplay` gives it its own group), and the card it
@@ -155,6 +151,17 @@ export function TurnSummary({
     !inline && soleActivity && isWorkflowActivity(soleActivity)
       ? soleActivity
       : null;
+  // Same reasoning for Agent groups. Wrapping one in a TurnSummary chevron
+  // made a completed agent look different from the live one: collapsed, it
+  // lost its status/count/usage row (only the outer label survived), and
+  // expanded it showed two stacked headers. Forwarding keeps "collapse"
+  // meaning "hide the nested transcript, keep the header and progress".
+  const agentCollapseOwner =
+    !inline && soleActivity && isAgentActivity(soleActivity) && kind !== "agents"
+      ? soleActivity
+      : null;
+  const agentRollupOwner =
+    !inline && kind === "agents" && sessionId ? visibleActivities : null;
 
   const renderedActivities = visibleActivities.map((act: ToolActivity) => {
     if (isWorkflowActivity(act)) {
@@ -169,6 +176,7 @@ export function TurnSummary({
         <AgentToolCallGroup
           key={act.toolUseId}
           activity={act}
+          sessionId={sessionId}
           searchQuery={searchQuery}
           worktreePath={worktreePath}
           inline={inline}
@@ -184,6 +192,7 @@ export function TurnSummary({
         worktreePath={worktreePath}
         inline={inline}
         mcp={mcp}
+        status={inline ? undefined : "done"}
       />
     );
   });
@@ -198,46 +207,58 @@ export function TurnSummary({
             onToggle={onToggle}
           />
         </div>
+      ) : agentCollapseOwner ? (
+        <AgentToolCallGroup
+          activity={agentCollapseOwner}
+          sessionId={sessionId}
+          searchQuery={searchQuery}
+          worktreePath={worktreePath}
+          collapsed={!isExpanded}
+          onToggle={onToggle}
+        />
+      ) : agentRollupOwner && sessionId ? (
+        <AgentRollupGroup
+          sessionId={sessionId}
+          activities={agentRollupOwner}
+          collapsed={collapsed}
+          onToggle={onToggle}
+          searchQuery={searchQuery}
+          worktreePath={worktreePath}
+        />
       ) : inline ? (
         <div className={styles.inlineTurnActivities}>{renderedActivities}</div>
       ) : (
-        <div className={styles.turnSummary}>
-          <div
-            className={styles.turnHeader}
-            role="button"
-            tabIndex={0}
-            aria-expanded={isExpanded}
-            aria-controls={activitiesId}
-            onClick={onToggle}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" || e.key === " ") {
-                e.preventDefault();
-                onToggle();
-              }
-            }}
+        <div className={groupStyles.turnSummary} data-tool-group>
+          <DisclosureHeader
+            className={groupStyles.turnHeader}
+            expanded={isExpanded}
+            onToggle={onToggle}
+            ariaControls={activitiesId}
           >
-            <span className={styles.toolChevron}>{isExpanded ? "⌄" : "›"}</span>
             {mcp && (
-              <Plug2
-                size={13}
+              <Icon name="connector"
+                size={14}
                 aria-hidden="true"
                 className={styles.mcpGroupIcon}
               />
             )}
-            <span className={styles.turnLabel}>
+            <span className={groupStyles.turnLabel}>
               {label != null ? (
-                renderTurnLabel(label)
+                label
               ) : (
-                `${visibleActivities.length} tool call${
-                  visibleActivities.length !== 1 ? "s" : ""
-                }`
+                visibleActivities.length === 1
+                  ? t("tool_calls_singular", { count: 1 })
+                  : t("tool_calls_plural", { count: visibleActivities.length })
               )}
               {showFooter && turn.messageCount > 0 &&
-                `, ${turn.messageCount} message${turn.messageCount !== 1 ? "s" : ""}`}
+                `, ${t("turn_summary_messages", { count: turn.messageCount })}`}
             </span>
-          </div>
+            {label == null || kind === "tools" || kind === "mcp" ? (
+              breakdown && <span className={styles.turnBreakdown}>{breakdown}</span>
+            ) : null}
+          </DisclosureHeader>
           {isExpanded && (
-            <div id={activitiesId} className={styles.turnActivities}>
+            <div id={activitiesId} className={groupStyles.turnActivities}>
               {renderedActivities}
             </div>
           )}

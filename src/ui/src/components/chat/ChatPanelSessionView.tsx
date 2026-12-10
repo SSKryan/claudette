@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import type {
   ContextType,
   Dispatch,
@@ -7,28 +8,20 @@ import type {
   SetStateAction,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { LoaderCircle, SendHorizontal } from "lucide-react";
+import { Icon, LoadingLabel } from "../ui";
 
 import type { AttachmentInput } from "../../types/chat";
 import type { DownloadableAttachment } from "../../utils/attachmentDownload";
-import {
-  submitAgentAnswer,
-  submitAgentApproval,
-  submitPlanApproval,
-} from "../../services/tauri";
 import { ChatAuthFailureCallout } from "../auth/ChatAuthFailureCallout";
-import { AgentApprovalCard } from "./AgentApprovalCard";
-import { AgentQuestionCard } from "./AgentQuestionCard";
 import { ChatEmptyState } from "./ChatEmptyState";
 import { ChatErrorBanner } from "./ChatErrorBanner";
+import { SubagentSummaryButton } from "./SubagentSummaryButton";
 import { ChatInputArea } from "./ChatInputArea";
 import { ChatSearchBar } from "./ChatSearchBar";
 import { CliInvocationBanner } from "./CliInvocationBanner";
 import { CurrentTurnTaskProgress } from "./CurrentTurnTaskProgress";
 import { MessagesWithTurns } from "./MessagesWithTurns";
 import { OverlayScrollbar } from "./OverlayScrollbar";
-import { PlanApprovalCard } from "./PlanApprovalCard";
-import { setPlanModeAndPersist } from "./planModePersistence";
 import { QueuedMessagesPopover } from "./QueuedMessagesPopover";
 import { ScrollContext } from "./ScrollContext";
 import { ScrollToBottomPill } from "./ScrollToBottomPill";
@@ -36,8 +29,11 @@ import { WorkflowStatusPill } from "./WorkflowStatusPill";
 import { SetupScriptBanner } from "./SetupScriptBanner";
 import { StreamingMessage } from "./StreamingMessage";
 import { StreamingThinkingBlock } from "./StreamingThinkingBlock";
-import { formatElapsedSeconds } from "./chatHelpers";
+import { PendingControlCards } from "./PendingControlCards";
+import { ProcessingIndicator } from "./ProcessingIndicator";
 import { extractMentionPaths } from "./queuedMessageEditing";
+import { DocRefCountChip } from "./documents/DocRefPill";
+import { splitQueuedContent } from "./documents/queuedDocRefs";
 import { usePendingChatPrompt } from "./usePendingChatPrompt";
 import styles from "./ChatPanel.module.css";
 import type { useChatPanelStore } from "./useChatPanelStore";
@@ -77,6 +73,7 @@ type ChatPanelSessionViewProps = Pick<
   | "showChatAuthLoginPanel"
   | "showThinkingBlocks"
   | "steerQueuedTooltip"
+  | "supportsMidTurnSteer"
   | "toolDisplayMode"
   | "updateQueuedMessage"
   | "workspaceEnvironmentError"
@@ -85,7 +82,6 @@ type ChatPanelSessionViewProps = Pick<
 > & {
   clearQueuedMessagesAndCancelEdit: (sessionId: string) => void;
   draftRef: MutableRefObject<string>;
-  elapsed: number;
   error: string | null;
   historyIndexRef: MutableRefObject<number>;
   historyRef: MutableRefObject<Record<string, string[]>>;
@@ -133,7 +129,6 @@ export function ChatPanelSessionView({
   clearPlanApproval,
   clearQueuedMessagesAndCancelEdit,
   draftRef,
-  elapsed,
   error,
   globalOffset,
   hasPendingTypewriter,
@@ -179,6 +174,7 @@ export function ChatPanelSessionView({
   showChatAuthLoginPanel,
   showThinkingBlocks,
   steerQueuedTooltip,
+  supportsMidTurnSteer,
   toolDisplayMode,
   updateQueuedMessage,
   workspaceEnvironmentError,
@@ -187,7 +183,60 @@ export function ChatPanelSessionView({
 }: ChatPanelSessionViewProps) {
   const { t } = useTranslation("chat");
   const cliInvocation = activeChatSessionRecord?.cli_invocation ?? null;
-  const formatElapsed = formatElapsedSeconds;
+  // Steering text may carry document blocks: show typed text plus a chip.
+  const steerShown =
+    pendingSteerContent == null ? null : splitQueuedContent(pendingSteerContent);
+
+  // Built once per relevant input change rather than inline in JSX:
+  // `MessagesWithTurns` is memoized, and fresh element props on every
+  // render of this view defeated that memo — the whole transcript
+  // re-rendered on any parent update.
+  const hasLiveActivities = activitiesCount > 0;
+  const liveTaskProgressNode = useMemo(
+    () =>
+      activeSessionId && hasLiveActivities ? (
+        <CurrentTurnTaskProgress sessionId={activeSessionId} />
+      ) : null,
+    [activeSessionId, hasLiveActivities],
+  );
+  const streamingThinkingNode = useMemo(
+    () =>
+      activeSessionId && hasThinking && showThinkingBlocks ? (
+        <StreamingThinkingBlock
+          sessionId={activeSessionId}
+          isStreaming={isRunning ?? false}
+          inline={toolDisplayMode === "inline"}
+          searchQuery={searchQuery}
+        />
+      ) : null,
+    [
+      activeSessionId,
+      hasThinking,
+      isRunning,
+      searchQuery,
+      showThinkingBlocks,
+      toolDisplayMode,
+    ],
+  );
+  const streamingMessageNode = useMemo(
+    () =>
+      activeSessionId && selectedWorkspaceId && (hasStreaming || hasPendingTypewriter) ? (
+        <StreamingMessage
+          sessionId={activeSessionId}
+          workspaceId={selectedWorkspaceId}
+          isStreaming={isRunning ?? false}
+          searchQuery={searchQuery}
+        />
+      ) : null,
+    [
+      activeSessionId,
+      hasPendingTypewriter,
+      hasStreaming,
+      isRunning,
+      searchQuery,
+      selectedWorkspaceId,
+    ],
+  );
 
   // Prompts handed off by a pinned prompt that opened its own tab. The
   // launcher can't call `onSend` directly — that closure is bound to
@@ -243,11 +292,7 @@ export function ChatPanelSessionView({
               <>
                 {isLoadingMore && (
                   <div className={styles.loadingOlder}>
-                    <LoaderCircle
-                      size={14}
-                      className={styles.loadingOlderSpinner}
-                    />
-                    Loading older messages…
+                    <LoadingLabel label={t("loading_older_messages")} />
                   </div>
                 )}
                 {activeSessionId && selectedWorkspaceId && (
@@ -264,31 +309,9 @@ export function ChatPanelSessionView({
                     searchQuery={searchQuery}
                     globalOffset={globalOffset}
                     toolDisplayMode={toolDisplayMode}
-                    liveTaskProgressNode={
-                      activitiesCount > 0 ? (
-                        <CurrentTurnTaskProgress sessionId={activeSessionId} />
-                      ) : null
-                    }
-                    streamingThinkingNode={
-                      hasThinking && showThinkingBlocks ? (
-                        <StreamingThinkingBlock
-                          sessionId={activeSessionId}
-                          isStreaming={isRunning ?? false}
-                          inline={toolDisplayMode === "inline"}
-                          searchQuery={searchQuery}
-                        />
-                      ) : null
-                    }
-                    streamingMessageNode={
-                      hasStreaming || hasPendingTypewriter ? (
-                        <StreamingMessage
-                          sessionId={activeSessionId}
-                          workspaceId={selectedWorkspaceId}
-                          isStreaming={isRunning ?? false}
-                          searchQuery={searchQuery}
-                        />
-                      ) : null
-                    }
+                    liveTaskProgressNode={liveTaskProgressNode}
+                    streamingThinkingNode={streamingThinkingNode}
+                    streamingMessageNode={streamingMessageNode}
                   />
                 )}
 
@@ -311,75 +334,19 @@ export function ChatPanelSessionView({
                   />
                 )}
 
-                {pendingQuestion && (
-                  <AgentQuestionCard
-                    question={pendingQuestion}
-                    onRespond={async (answers) => {
-                      if (!activeSessionId) return;
-                      const sid = activeSessionId;
-                      const toolUseId = pendingQuestion.toolUseId;
-                      try {
-                        await submitAgentAnswer(sid, toolUseId, answers);
-                        clearAgentQuestion(sid);
-                      } catch (e) {
-                        console.error("Failed to submit agent answer:", e);
-                        setError(String(e));
-                      }
-                    }}
-                  />
-                )}
-
-                {pendingPlan && selectedWorkspaceId && (
-                  <PlanApprovalCard
-                    approval={pendingPlan}
-                    workspaceId={selectedWorkspaceId}
-                    remoteConnectionId={ws?.remote_connection_id ?? undefined}
-                    onRespond={async (approved, reason) => {
-                      if (!activeSessionId) return;
-                      const sid = activeSessionId;
-                      const toolUseId = pendingPlan.toolUseId;
-                      const codexPlanApproval = pendingPlan.source === "codex";
-                      try {
-                        await submitPlanApproval(sid, toolUseId, approved, reason);
-                        clearPlanApproval(sid);
-                        if (codexPlanApproval) {
-                          if (approved) {
-                            await setPlanModeAndPersist(sid, false);
-                            await onSend("Implement the plan.");
-                          } else if (reason?.trim()) {
-                            await setPlanModeAndPersist(sid, true);
-                            await onSend(
-                              `${reason.trim()}\n\nRevise the plan to address this feedback. Do not begin implementation.`,
-                            );
-                          }
-                        } else {
-                          await setPlanModeAndPersist(sid, false);
-                        }
-                      } catch (e) {
-                        console.error("Failed to submit plan approval:", e);
-                        setError(String(e));
-                      }
-                    }}
-                  />
-                )}
-
-                {pendingApproval && (
-                  <AgentApprovalCard
-                    approval={pendingApproval}
-                    onRespond={async (approved, reason) => {
-                      if (!activeSessionId) return;
-                      const sid = activeSessionId;
-                      const toolUseId = pendingApproval.toolUseId;
-                      try {
-                        await submitAgentApproval(sid, toolUseId, approved, reason);
-                        clearAgentApproval(sid);
-                      } catch (e) {
-                        console.error("Failed to submit agent approval:", e);
-                        setError(String(e));
-                      }
-                    }}
-                  />
-                )}
+                <PendingControlCards
+                  activeSessionId={activeSessionId}
+                  selectedWorkspaceId={selectedWorkspaceId}
+                  ws={ws}
+                  pendingQuestion={pendingQuestion}
+                  pendingPlan={pendingPlan}
+                  pendingApproval={pendingApproval}
+                  clearAgentQuestion={clearAgentQuestion}
+                  clearPlanApproval={clearPlanApproval}
+                  clearAgentApproval={clearAgentApproval}
+                  setError={setError}
+                  onSend={onSend}
+                />
 
                 {isSteeringQueued && (
                   <div
@@ -388,42 +355,27 @@ export function ChatPanelSessionView({
                     aria-label={t("steer_pending_aria")}
                   >
                     <span className={styles.pendingSteerIcon} aria-hidden="true">
-                      <SendHorizontal size={12} />
+                      <Icon name="send" size={14} />
                     </span>
                     <span className={styles.pendingSteerLabel} aria-hidden="true">
                       {t("steer_pending_label")}
                     </span>
                     <span className={styles.pendingSteerContent}>
-                      {pendingSteerContent ?? t("steer_pending_attachment")}
+                      {steerShown
+                        ? steerShown.text
+                        : t("steer_pending_attachment")}
+                      <DocRefCountChip count={steerShown?.refCount ?? 0} />
                     </span>
                   </div>
                 )}
 
                 {isRunning && !pendingQuestion && !pendingPlan && !pendingApproval && (
-                  <div
-                    ref={processingRef}
-                    className={styles.processing}
-                    role="status"
-                    aria-label={
-                      ws?.agent_status === "Compacting"
-                        ? t("compacting_aria", {
-                            elapsed: formatElapsed(elapsed),
-                          })
-                        : t("processing_aria", {
-                            elapsed: formatElapsed(elapsed),
-                          })
-                    }
-                  >
-                    <span className={styles.spinnerWrap} aria-hidden="true">
-                      <span className={styles.spinner} />
-                    </span>
-                    {ws?.agent_status === "Compacting" && (
-                      <span className={styles.compactingLabel}>
-                        {t("compacting_label")}
-                      </span>
-                    )}
-                    <span className={styles.elapsed}>{formatElapsed(elapsed)}</span>
-                  </div>
+                  <ProcessingIndicator
+                    workspaceId={selectedWorkspaceId}
+                    isRunning={isRunning}
+                    isCompacting={ws?.agent_status === "Compacting"}
+                    processingRef={processingRef}
+                  />
                 )}
 
                 {error && (
@@ -450,11 +402,16 @@ export function ChatPanelSessionView({
         onClick={scrollToBottom}
       />
 
+      {selectedWorkspaceId && activeSessionId && (
+        <SubagentSummaryButton workspaceId={selectedWorkspaceId} sessionId={activeSessionId} />
+      )}
+
       {queuedMessages.length > 0 && activeSessionId && (
         <QueuedMessagesPopover
           queuedMessages={queuedMessages}
           isRemote={!!ws?.remote_connection_id}
           isRunning={isRunning}
+          supportsMidTurnSteer={supportsMidTurnSteer}
           isSteeringQueued={isSteeringQueued}
           steerQueuedTooltip={steerQueuedTooltip}
           onEditingChange={(isEditing) =>
@@ -477,6 +434,7 @@ export function ChatPanelSessionView({
           onRunShellCommand={onRunShellCommand}
           onStop={onStop}
           isRunning={isRunning}
+          supportsMidTurnSteer={supportsMidTurnSteer}
           workspaceEnvironmentPreparing={workspaceEnvironmentPreparing}
           isRemote={!!ws?.remote_connection_id}
           hasQueuedMessages={queuedMessages.length > 0}

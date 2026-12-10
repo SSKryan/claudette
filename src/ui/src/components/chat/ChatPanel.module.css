@@ -37,56 +37,6 @@
   min-height: 0;
 }
 
-/* Optimistic-fork placeholder. Rendered in place of the chat content
-   between the user clicking "Fork from here" and the backend's
-   `fork_workspace_at_checkpoint` returning. The user has already been
-   navigated to the placeholder workspace at this point — this placard
-   tells them what's happening so the navigation doesn't read as an
-   inexplicable empty pane. Same flex sizing as `.empty` / `.loadingShell`
-   so the surrounding chrome doesn't reflow when the swap completes. */
-.preparingFork {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 12px;
-  color: var(--text-faint);
-  font-size: 14px;
-  letter-spacing: 0.01em;
-}
-
-.preparingForkSpinner {
-  animation: preparingForkSpin 1s linear infinite;
-  color: var(--accent-primary);
-  opacity: 0.7;
-}
-
-.preparingForkText {
-  text-align: center;
-  max-width: 320px;
-  line-height: 1.4;
-}
-
-/* Sub-line under the main placard text — used by the
-   optimistic-create placard to show the generated workspace slug as
-   secondary info, so the primary "Preparing workspace in <repo>…"
-   line stays readable while the slug is still visible. Muted color
-   + smaller font matches the visual weight of a hint. */
-.preparingForkSub {
-  margin-top: 6px;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  color: var(--text-muted);
-  letter-spacing: 0;
-}
-
-@keyframes preparingForkSpin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
 /* Messages area */
 /* Wraps the search bar + scrolling messages list. The bar is absolutely
    positioned over the top of this wrapper so opening Cmd+F doesn't push
@@ -139,25 +89,6 @@
   color: var(--text-faint);
   font-size: 14px;
   letter-spacing: 0.01em;
-}
-
-.empty::before {
-  content: ">";
-  display: block;
-  font-size: 28px;
-  font-weight: 200;
-  color: rgba(var(--accent-primary-rgb), 0.2);
-  font-family: var(--font-mono);
-}
-
-.emptyPreparing::before {
-  content: none;
-}
-
-.emptySpinner {
-  animation: preparingForkSpin 1s linear infinite;
-  color: var(--accent-primary);
-  opacity: 0.7;
 }
 
 .emptyTitle {
@@ -355,6 +286,21 @@
   flex-shrink: 0;
 }
 
+/* Marks a user prompt that the scheduler injected (vs. one the user typed),
+   so it's clear what triggered the agent's work. */
+.scheduledBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 8px;
+  background: var(--accent-bg);
+  color: var(--accent-primary);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
 .role_Assistant .roleLabel {
   display: none;
 }
@@ -449,37 +395,6 @@
   margin-top: 4px;
 }
 
-.spinnerWrap {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 14px;
-  height: 14px;
-  color: var(--accent-primary);
-  filter: drop-shadow(0 0 3px rgba(var(--accent-primary-rgb), 0.4));
-}
-
-.spinner {
-  width: 100%;
-  height: 100%;
-  border-radius: 50%;
-  background: conic-gradient(currentColor 225deg, transparent 225deg);
-  mask: radial-gradient(circle closest-side, transparent calc(100% - 2px), black calc(100% - 2px));
-  -webkit-mask: radial-gradient(circle closest-side, transparent calc(100% - 2px), black calc(100% - 2px));
-  animation: spin 0.8s linear infinite;
-}
-
-@keyframes spin {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .spinner {
-    animation: none;
-  }
-}
-
 /* Pending steering prompt indicator */
 .pendingSteer {
   display: flex;
@@ -560,67 +475,15 @@
   gap: 0;
 }
 
-.turnSummary {
-  border: 1px solid var(--divider);
-  border-radius: 6px;
-  margin: 4px 0;
-  transition: border-color var(--transition-fast);
-  overflow: hidden;
-  flex-shrink: 0;
-}
-
-.turnSummary:hover {
-  border-color: var(--text-faint);
-}
-
-.turnHeader {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 10px;
-  background: transparent;
-  font-size: 12px;
-  transition: background var(--transition-fast);
-}
-
-.turnHeader[role="button"] {
-  cursor: pointer;
-}
-
-.turnSummary:hover > .turnHeader {
-  background: var(--hover-bg-subtle);
-}
-
-.turnLabel {
-  color: var(--text-dim);
-  font-weight: 500;
-  font-size: 12px;
-}
+/* The grouped tool-call block (.turnSummary, .turnHeader, .turnLabel,
+   .turnActivities) lives in ToolCallGroup.module.css. */
 
 /* Plug2 marker on an MCP tool group header — sits between the chevron and
-   the server-name label. Accent-colored to read as a first-class transcript
-   element alongside the skill-activation marker. */
+   the server-name label. Neutral: coral is reserved for running state and
+   the primary action. */
 .mcpGroupIcon {
   flex-shrink: 0;
-  color: var(--accent-primary);
-}
-
-.turnActivities {
-  border-top: 1px solid var(--divider);
-  padding: 4px;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.turnActivities .toolActivity {
-  border: none;
-  border-radius: 0;
-}
-
-.turnActivities .toolHeader {
-  padding: 2px 8px;
-  cursor: default;
+  color: var(--text-muted);
 }
 
 .turnSummaryWrapper {
@@ -630,7 +493,7 @@
   margin: 4px 0;
 }
 
-.turnSummaryWrapper > .turnSummary {
+.turnSummaryWrapper > [data-tool-group] {
   margin: 0;
 }
 
@@ -1135,7 +998,7 @@
 
 .toolName {
   font-weight: 500;
-  color: var(--text-muted);
+  color: var(--text-primary);
   flex-shrink: 0;
   font-family: var(--font-mono);
   font-size: 11px;
@@ -1202,14 +1065,14 @@
 
 .skillActivationIcon {
   flex-shrink: 0;
-  color: var(--accent-primary);
+  color: var(--text-muted);
 }
 
 .skillActivationName {
   font-family: var(--font-mono);
   font-size: 12px;
   font-weight: 500;
-  color: var(--text-muted);
+  color: var(--text-primary);
 }
 
 .skillActivationSuffix {
@@ -1243,45 +1106,9 @@
   overflow-wrap: anywhere;
 }
 
-.agentToolProgress {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 0 8px 4px 8px;
-  color: var(--text-faint);
-  font-family: var(--font-mono);
-  font-size: 11px;
-}
-
-.agentToolStatus {
-  color: var(--text-dim);
-}
-
-.agentToolGroup {
-  border: 1px solid var(--divider);
-  border-radius: 6px;
-}
-
 .agentToolGroupInline {
   border: none;
   border-radius: 0;
-}
-
-.agentToolGroupHeader {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 10px 2px 10px;
-  min-width: 0;
-}
-
-.agentToolGroupHeader[role="button"] {
-  cursor: pointer;
-}
-
-.agentToolGroupInline .agentToolGroupHeader {
-  padding: 2px 8px;
 }
 
 .agentToolCallList {
@@ -1308,12 +1135,10 @@
 }
 
 .agentNestedRole {
-  color: var(--text-faint);
-  font-family: var(--font-mono);
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0;
-  text-transform: uppercase;
+  color: var(--text-muted);
+  font-size: var(--type-caption-size);
+  line-height: var(--type-caption-lh);
+  font-weight: var(--type-caption-weight);
 }
 
 .agentNestedText {
@@ -1369,9 +1194,53 @@
   content: " ";
 }
 
-.agentToolCallStatus {
+/* Nested call state sits at the row's end, centred on the first line. */
+.agentToolCallStateIcon {
   flex: 0 0 auto;
-  color: var(--text-dim);
+  margin: 4px 0 0 auto;
+}
+
+/* What a tool-call row is, by kind: always muted, never tinted per tool. */
+.toolGlyph {
+  flex: 0 0 auto;
+  color: var(--text-muted);
+}
+
+.agentToolCall .toolGlyph {
+  margin-top: 1px;
+}
+
+/* Long subagent results start clamped; the toggle below reveals the rest. */
+.agentResultClamped {
+  max-height: 180px;
+  overflow: hidden;
+  mask-image: linear-gradient(to bottom, black 70%, transparent);
+}
+
+/* Muted per-tool breakdown after a group's "N tool calls" label. */
+.turnBreakdown {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agentShowMore {
+  justify-self: start;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.agentShowMore:hover {
+  text-decoration: underline;
 }
 
 .toolContent {
@@ -1602,10 +1471,6 @@
   opacity: 0.55;
 }
 
-.queuedSteerSpinner {
-  animation: spin 0.8s linear infinite;
-}
-
 .queuedCancel {
   display: inline-flex;
   align-items: center;
@@ -1640,8 +1505,10 @@
   outline: none;
 }
 
+/* Neutral focus, like the app's other text inputs: coral is reserved for
+   running state and the one primary action (Send). */
 .inputArea:focus-within {
-  border-color: rgba(var(--accent-primary-rgb), 0.5);
+  border-color: var(--text-dim);
 }
 
 .inputAreaShell {
@@ -1789,182 +1656,6 @@
 
 @media (prefers-reduced-motion: reduce) {
   .ultrathinkCharAnimated {
-    animation: none;
-  }
-}
-
-.sendBtn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--accent-primary);
-  border: none;
-  color: var(--app-bg);
-  width: 32px;
-  height: 32px;
-  padding: 0;
-  border-radius: var(--radius-md);
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: background var(--transition-fast);
-  box-shadow: 0 2px 8px rgba(var(--accent-primary-rgb), 0.35);
-}
-
-.sendBtn:hover:not(:disabled) {
-  background: var(--accent-dim);
-}
-
-.sendBtn:active:not(:disabled) {
-  filter: brightness(0.95);
-}
-
-.sendBtn:disabled {
-  opacity: 0.35;
-  cursor: not-allowed;
-  filter: saturate(0.5);
-}
-
-.sendBtnStop {
-  background: var(--hover-bg-subtle);
-  border: 1px solid var(--divider);
-  color: var(--text-muted);
-  box-shadow: none;
-}
-
-.sendBtnStop:hover:not(:disabled) {
-  background: var(--hover-bg);
-  border-color: var(--text-dim);
-  color: var(--text-primary);
-  filter: none;
-}
-
-.sendBtnStop:active:not(:disabled) {
-  filter: brightness(0.95);
-}
-
-.voiceBtn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 32px;
-  height: 32px;
-  padding: 0;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--divider);
-  background: var(--hover-bg-subtle);
-  color: var(--text-muted);
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
-}
-
-.voiceBtn:hover:not(:disabled) {
-  background: var(--hover-bg);
-  border-color: rgba(var(--accent-primary-rgb), 0.45);
-  color: var(--text-primary);
-}
-
-.voiceBtn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.voiceBtnRecording {
-  background: rgba(var(--accent-primary-rgb), 0.14);
-  border-color: rgba(var(--accent-primary-rgb), 0.55);
-  color: var(--accent-primary);
-}
-
-.voiceBtnTranscribing {
-  background: var(--panel-bg);
-  border-color: var(--status-running);
-  color: var(--text-primary);
-}
-
-.voiceRecordingStatus,
-.voiceStatusText,
-.voiceErrorBtn {
-  height: 28px;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 0 8px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--divider);
-  background: var(--hover-bg-subtle);
-  color: var(--text-muted);
-  font-size: var(--fs-xs);
-  white-space: nowrap;
-}
-
-.voiceStatusText {
-  max-width: min(300px, 38vw);
-}
-
-.voiceStatusText span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.voiceStatusSpinner {
-  flex-shrink: 0;
-  animation: voice-spin 0.9s linear infinite;
-}
-
-.voiceErrorBtn {
-  cursor: pointer;
-  color: var(--status-stopped);
-  background: color-mix(in srgb, var(--status-stopped) 8%, transparent);
-  border-color: var(--status-stopped);
-  max-width: min(280px, 32vw);
-  font-size: var(--fs-xs);
-  animation: voice-error-fade-in 180ms ease-out;
-}
-
-.voiceErrorBtn:hover {
-  background: color-mix(in srgb, var(--status-stopped) 14%, transparent);
-}
-
-.voiceErrorIcon {
-  flex-shrink: 0;
-}
-
-.voiceErrorText {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-width: 0;
-}
-
-@keyframes voice-error-fade-in {
-  from { opacity: 0; transform: translateY(-2px); }
-  to   { opacity: 1; transform: translateY(0); }
-}
-
-.voiceWaveform {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  width: 16px;
-  height: 14px;
-}
-
-.voiceWaveform span {
-  display: block;
-  width: 3px;
-  min-height: 4px;
-  border-radius: 2px;
-  background: var(--accent-primary);
-}
-
-@keyframes voice-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .voiceStatusSpinner {
     animation: none;
   }
 }
@@ -2126,19 +1817,4 @@
   padding: 8px 16px;
   font-size: 12px;
   color: var(--text-muted);
-}
-
-.loadingOlderSpinner {
-  animation: spin 1s linear infinite;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .loadingOlderSpinner {
-    animation: none;
-  }
-}
-
-@keyframes spin {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
 }

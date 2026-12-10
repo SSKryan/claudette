@@ -20,6 +20,8 @@ const appStore = vi.hoisted(() => ({
   setAlternativeBackendsEnabled: vi.fn(),
   codexEnabled: true,
   setCodexEnabled: vi.fn(),
+  antigravityEnabled: true,
+  setAntigravityEnabled: vi.fn(),
   agentBackends: [] as AgentBackendConfig[],
   setAgentBackends: vi.fn((backends: AgentBackendConfig[]) => {
     appStore.agentBackends = backends;
@@ -62,9 +64,11 @@ const serviceMocks = vi.hoisted(() => ({
   refreshAgentBackendModels: vi.fn(() => Promise.resolve([])),
   resetAgentSession: vi.fn(() => Promise.resolve()),
   testAgentBackend: vi.fn(() =>
-    Promise.resolve({ ok: true, message: "OK", backends: [] }),
+    Promise.resolve({ ok: true, message: "OK", backends: [] as AgentBackendConfig[] }),
   ),
   launchCodexLogin: vi.fn(() => Promise.resolve()),
+  launchAntigravityLogin: vi.fn(() => Promise.resolve()),
+  deleteAgentBackend: vi.fn(() => Promise.resolve([] as AgentBackendConfig[])),
   defaultHarnessForKind: (kind: AgentBackendConfig["kind"]) => {
     switch (kind) {
       case "anthropic":
@@ -76,6 +80,10 @@ const serviceMocks = vi.hoisted(() => ({
         return "claude_code" as const;
       case "codex_native":
         return "codex_app_server" as const;
+      case "antigravity":
+        return "antigravity_acp" as const;
+      case "custom_acp":
+        return "acp" as const;
     }
   },
   availableHarnessesForKind: (kind: AgentBackendConfig["kind"]) => {
@@ -89,6 +97,10 @@ const serviceMocks = vi.hoisted(() => ({
         return ["claude_code"] as const;
       case "codex_native":
         return ["codex_app_server"] as const;
+      case "antigravity":
+        return ["antigravity_acp"] as const;
+      case "custom_acp":
+        return ["acp"] as const;
     }
   },
   effectiveHarness: (backend: AgentBackendConfig) => {
@@ -104,6 +116,10 @@ const serviceMocks = vi.hoisted(() => ({
         return "claude_code" as const;
       case "codex_native":
         return "codex_app_server" as const;
+      case "antigravity":
+        return "antigravity_acp" as const;
+      case "custom_acp":
+        return "acp" as const;
     }
   },
   getClaudeAuthStatus: vi.fn<() => Promise<ClaudeAuthStatus>>(() =>
@@ -158,6 +174,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 vi.mock("react-i18next", () => ({
+  initReactI18next: { type: "3rdParty", init: () => undefined },
   useTranslation: () => ({
     t: (key: string) => key,
   }),
@@ -207,6 +224,7 @@ describe("ModelSettings", () => {
     appStore.alternativeBackendsEnabled = true;
     appStore.alternativeBackendsAvailable = true;
     appStore.codexEnabled = true;
+    appStore.antigravityEnabled = true;
     appStore.agentBackends = [];
     appStore.settingsFocus = null;
     appStore.claudeAuthFailure = null;
@@ -261,6 +279,73 @@ describe("ModelSettings", () => {
     }
   });
 
+  it("lists the Antigravity card on its own switch while Agent providers is off", async () => {
+    appStore.alternativeBackendsEnabled = false;
+    appStore.codexEnabled = false;
+    const agy = backend({ id: "antigravity", label: "Antigravity", kind: "antigravity" });
+    const ollama = backend({ id: "ollama", label: "Ollama", kind: "ollama" });
+    appStore.agentBackends = [agy, ollama];
+    serviceMocks.listAgentBackends.mockResolvedValueOnce({
+      backends: [agy, ollama],
+      default_backend_id: "anthropic",
+      warnings: [],
+    });
+
+    const container = await renderModelSettings();
+
+    expect(container.textContent).toContain("Antigravity");
+    expect(container.textContent).not.toContain("Ollama");
+  });
+
+  it("turning the Antigravity switch off persists it and records the auto-detect opt-out", async () => {
+    const container = await renderModelSettings();
+    const toggle = container.querySelector<HTMLElement>(
+      '[role="switch"][aria-label="models_antigravity_aria"]',
+    );
+    expect(toggle).not.toBeNull();
+    expect(toggle?.getAttribute("aria-checked")).toBe("true");
+
+    await act(async () => {
+      toggle?.click();
+    });
+
+    expect(appStore.setAntigravityEnabled).toHaveBeenCalledWith(false);
+    expect(serviceMocks.setAppSetting).toHaveBeenCalledWith("antigravity_enabled", "false");
+    expect(serviceMocks.setAppSetting).toHaveBeenCalledWith(
+      "agent_backend_auto_detect_disabled:antigravity",
+      "true",
+    );
+    // Agent providers is a separate switch and stays as it was.
+    expect(serviceMocks.setAppSetting).not.toHaveBeenCalledWith(
+      "alternative_backends_enabled",
+      expect.anything(),
+    );
+    // The opt-out is written before the switch itself.
+    const keys = serviceMocks.setAppSetting.mock.calls.map((call: unknown[]) => call[0]);
+    expect(keys.indexOf("agent_backend_auto_detect_disabled:antigravity")).toBeLessThan(
+      keys.indexOf("antigravity_enabled"),
+    );
+  });
+
+  it("turning the Antigravity switch on persists it and clears the auto-detect opt-out", async () => {
+    appStore.antigravityEnabled = false;
+    const container = await renderModelSettings();
+    const toggle = container.querySelector<HTMLElement>(
+      '[role="switch"][aria-label="models_antigravity_aria"]',
+    );
+    expect(toggle?.getAttribute("aria-checked")).toBe("false");
+
+    await act(async () => {
+      toggle?.click();
+    });
+
+    expect(appStore.setAntigravityEnabled).toHaveBeenCalledWith(true);
+    expect(serviceMocks.setAppSetting).toHaveBeenCalledWith("antigravity_enabled", "true");
+    expect(serviceMocks.deleteAppSetting).toHaveBeenCalledWith(
+      "agent_backend_auto_detect_disabled:antigravity",
+    );
+  });
+
   it("checks Claude Code auth status from the Models provider section", async () => {
     serviceMocks.getClaudeAuthStatus.mockResolvedValue({
       state: "signed_in",
@@ -311,6 +396,400 @@ describe("ModelSettings", () => {
     expect(
       container.querySelector('button[aria-label="models_default_plan_mode"]'),
     ).not.toBeNull();
+  });
+
+  it("gives the OpenAI API card a model checklist that saves what is unchecked", async () => {
+    const openai = backend({
+      id: "openai-api",
+      label: "OpenAI API",
+      kind: "openai_api",
+      base_url: "https://example.com/v1",
+      default_model: "claude-sonnet-4-5",
+      model_discovery: true,
+      discovered_models: ["claude-sonnet-4-5", "deepseek-chat", "grok-4"].map((id) => ({
+        id,
+        label: id,
+        context_window_tokens: 128_000,
+        discovered: true,
+      })),
+    });
+    appStore.agentBackends = [openai];
+    serviceMocks.listAgentBackends.mockResolvedValue({
+      backends: [openai],
+      default_backend_id: "anthropic",
+      warnings: [],
+    });
+    serviceMocks.saveAgentBackend.mockClear();
+
+    const container = await renderModelSettings();
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const boxes = Array.from(
+      container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'),
+    );
+    expect(boxes.map((box) => box.checked)).toEqual([true, true, true]);
+    // The checklist replaces the read-only chips and the comma-separated
+    // manual-models field on this card.
+    expect(container.textContent).not.toContain("models_backend_discovered_models");
+    expect(container.textContent).not.toContain("models_backend_manual_models");
+    expect(container.textContent).toContain("models_backend_list_add");
+    // The API key field is still there.
+    expect(container.querySelector('input[type="password"]')).not.toBeNull();
+
+    await act(async () => {
+      boxes[2].click();
+    });
+    expect(boxes[2].checked).toBe(false);
+    expect(boxes[0].checked && boxes[1].checked).toBe(true);
+    // The card autosaves its draft on a short debounce.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+    });
+    expect(serviceMocks.saveAgentBackend).toHaveBeenLastCalledWith(
+      expect.objectContaining({ id: "openai-api", hidden_models: ["grok-4"] }),
+    );
+  });
+
+  it("offers a protocol choice for a compatible endpoint and saves an override", async () => {
+    const openai = backend({
+      id: "openai-api",
+      label: "OpenAI API",
+      kind: "openai_api",
+      base_url: "https://example.com/v1",
+      default_model: null,
+      model_discovery: true,
+      detected_api_protocol: "anthropic_messages",
+    });
+    appStore.agentBackends = [openai];
+    serviceMocks.listAgentBackends.mockResolvedValue({
+      backends: [openai],
+      default_backend_id: "anthropic",
+      warnings: [],
+    });
+    serviceMocks.saveAgentBackend.mockClear();
+
+    const container = await renderModelSettings();
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const select = Array.from(container.querySelectorAll("select")).find((candidate) =>
+      Array.from(candidate.options).some((option) => option.value === "anthropic_messages"),
+    ) as HTMLSelectElement;
+    expect(select, "protocol select is rendered").toBeDefined();
+    // Auto-detect is the default, and names what was detected.
+    expect(select.value).toBe("");
+    expect(select.options[0].textContent).toBe("models_backend_protocol_auto_detected");
+    expect(Array.from(select.options).map((option) => option.value)).toEqual([
+      "",
+      "anthropic_messages",
+      "openai_responses",
+    ]);
+
+    // The card is headed "API endpoints". The endpoint's name is its tab
+    // (renamable in place), and the summary line leads with the protocol
+    // in place of the raw kind.
+    expect(container.textContent).toContain("models_backend_api_endpoints");
+    expect(container.textContent).toContain("models_backend_protocol_anthropic · ");
+    expect(container.textContent).not.toContain("openai_api · ");
+    const title = container.querySelector<HTMLButtonElement>(
+      'button[title="models_backend_rename"]',
+    );
+    expect(title?.textContent).toBe("OpenAI API");
+
+    await act(async () => {
+      select.value = "openai_responses";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+    });
+    expect(serviceMocks.saveAgentBackend).toHaveBeenLastCalledWith(
+      expect.objectContaining({ id: "openai-api", api_protocol: "openai_responses" }),
+    );
+
+    // Renaming from the title saves the new name with the card.
+    await act(async () => {
+      title?.click();
+    });
+    const nameInput = container.querySelector<HTMLInputElement>(
+      'input[aria-label="models_backend_rename"]',
+    ) as HTMLInputElement;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(
+        nameInput,
+        "Work gateway",
+      );
+      nameInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      nameInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+    });
+    expect(serviceMocks.saveAgentBackend).toHaveBeenLastCalledWith(
+      expect.objectContaining({ id: "openai-api", label: "Work gateway" }),
+    );
+  });
+
+  it("keeps the protocol field for OpenAI's own API, fixed to Responses, and off other cards", async () => {
+    const openai = backend({
+      id: "openai-api",
+      label: "OpenAI API",
+      kind: "openai_api",
+      base_url: "https://api.openai.com",
+      default_model: null,
+      model_discovery: true,
+      // Left over from when the card pointed at another endpoint.
+      api_protocol: "anthropic_messages",
+    });
+    const ollama = backend({
+      id: "ollama",
+      label: "Ollama",
+      kind: "ollama",
+      base_url: "http://localhost:11434",
+      default_model: null,
+      model_discovery: true,
+    });
+    appStore.agentBackends = [openai, ollama];
+    serviceMocks.listAgentBackends.mockResolvedValue({
+      backends: [openai, ollama],
+      default_backend_id: "anthropic",
+      warnings: [],
+    });
+
+    const container = await renderModelSettings();
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // The field is always on the card, so the form never reflows while a
+    // Base URL is typed. For OpenAI's own API it is fixed: disabled, on
+    // auto, and not showing the stale choice as if it applied.
+    const protocolSelects = Array.from(container.querySelectorAll("select")).filter(
+      (candidate) =>
+        Array.from(candidate.options).some((option) => option.value === "anthropic_messages"),
+    );
+    expect(protocolSelects).toHaveLength(1);
+    expect(protocolSelects[0].disabled).toBe(true);
+    expect(protocolSelects[0].value).toBe("");
+    expect(protocolSelects[0].options[0].textContent).toBe(
+      "models_backend_protocol_auto_detected",
+    );
+    expect(container.textContent).toContain("models_backend_protocol_openai · ");
+    // OpenAI's own API is an endpoint like any other: same heading, with
+    // "OpenAI API" as its name. Exactly one card (not Ollama's) gets it.
+    expect(container.textContent).toContain("models_backend_api_endpoints");
+    const names = container.querySelectorAll('button[title="models_backend_rename"]');
+    expect(names).toHaveLength(1);
+    expect(names[0].textContent).toBe("OpenAI API");
+    expect(container.textContent).not.toContain("openai_api · ");
+    // Other cards keep their own title and kind line.
+    expect(container.textContent).toContain("Ollama");
+    expect(container.textContent).toContain("ollama · ");
+  });
+
+  it("lets the protocol be picked before a Base URL is entered", async () => {
+    const openai = backend({
+      id: "openai-api",
+      label: "OpenAI API",
+      kind: "openai_api",
+      base_url: null,
+      default_model: null,
+      model_discovery: true,
+    });
+    appStore.agentBackends = [openai];
+    serviceMocks.listAgentBackends.mockResolvedValue({
+      backends: [openai],
+      default_backend_id: "anthropic",
+      warnings: [],
+    });
+    serviceMocks.saveAgentBackend.mockClear();
+
+    const container = await renderModelSettings();
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const select = Array.from(container.querySelectorAll("select")).find((candidate) =>
+      Array.from(candidate.options).some((option) => option.value === "anthropic_messages"),
+    ) as HTMLSelectElement;
+    expect(select.disabled).toBe(false);
+    // Nothing has been detected for a card with no endpoint yet.
+    expect(select.options[0].textContent).toBe("models_backend_protocol_auto");
+    // The empty field names the default it falls back to.
+    expect(
+      container.querySelector('input[placeholder="https://api.openai.com"]'),
+    ).not.toBeNull();
+
+    await act(async () => {
+      select.value = "anthropic_messages";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+    });
+    expect(serviceMocks.saveAgentBackend).toHaveBeenLastCalledWith(
+      expect.objectContaining({ id: "openai-api", api_protocol: "anthropic_messages" }),
+    );
+  });
+
+  it("keeps every API endpoint in one card, as tabs, with Remove on added ones", async () => {
+    const builtin = backend({
+      id: "openai-api",
+      label: "OpenAI API",
+      kind: "openai_api",
+      base_url: "https://api.openai.com",
+      enabled: false,
+      default_model: null,
+      model_discovery: true,
+    });
+    const codex = backend({ id: "codex", label: "Codex", kind: "codex_native" });
+    const added = backend({
+      id: "endpoint-example-com",
+      label: "example.com",
+      kind: "openai_api",
+      base_url: "https://example.com/v1",
+      enabled: true,
+      default_model: null,
+      model_discovery: true,
+      detected_api_protocol: "anthropic_messages",
+    });
+    appStore.agentBackends = [builtin, codex, added];
+    serviceMocks.listAgentBackends.mockResolvedValue({
+      backends: [builtin, codex, added],
+      default_backend_id: "anthropic",
+      warnings: [],
+    });
+    serviceMocks.deleteAgentBackend.mockClear();
+    serviceMocks.deleteAgentBackend.mockResolvedValue([builtin, codex]);
+
+    const container = await renderModelSettings();
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // One card for both endpoints: its heading appears once, with a tab each.
+    const text = () => container.textContent ?? "";
+    expect(text().split("models_backend_api_endpoints").length - 1).toBe(1);
+    const tabs = () => Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    expect(tabs().map((tab) => tab.textContent)).toEqual(["OpenAI API", "example.com"]);
+    // Only the selected endpoint's settings are drawn. It opens on the one
+    // that is switched on, and an added endpoint can be removed.
+    const baseUrls = () =>
+      Array.from(container.querySelectorAll<HTMLInputElement>("input"))
+        .map((input) => input.value)
+        .filter((value) => value.startsWith("https://"));
+    expect(baseUrls()).toEqual(["https://example.com/v1"]);
+    const removeButtons = () =>
+      Array.from(container.querySelectorAll("button")).filter(
+        (candidate) => candidate.textContent === "models_acp_remove",
+      );
+    expect(removeButtons()).toHaveLength(1);
+    // The plus for another endpoint is part of the card.
+    expect(
+      container.querySelector('button[aria-label="models_endpoint_add_button"]'),
+    ).not.toBeNull();
+
+    // The built-in endpoint's tab shows its settings, with no Remove.
+    await act(async () => {
+      tabs()[0].click();
+    });
+    expect(baseUrls()).toEqual(["https://api.openai.com"]);
+    expect(removeButtons()).toHaveLength(0);
+
+    // Back on the added endpoint, Remove deletes that endpoint.
+    await act(async () => {
+      tabs()[1].click();
+    });
+    await act(async () => {
+      removeButtons()[0].click();
+      await Promise.resolve();
+    });
+    expect(serviceMocks.deleteAgentBackend).toHaveBeenCalledWith("endpoint-example-com");
+  });
+
+  it("shows a failed test as an error on the card", async () => {
+    const openai = backend({
+      id: "openai-api",
+      label: "OpenAI API",
+      kind: "openai_api",
+      base_url: "https://example.com/v1",
+      default_model: null,
+      model_discovery: true,
+    });
+    appStore.agentBackends = [openai];
+    serviceMocks.listAgentBackends.mockResolvedValue({
+      backends: [openai],
+      default_backend_id: "anthropic",
+      warnings: [],
+    });
+    serviceMocks.saveAgentBackend.mockResolvedValue([openai]);
+    serviceMocks.testAgentBackend.mockResolvedValueOnce({
+      ok: false,
+      message: "OpenAI API rejected the API key. Check the key and test again.",
+      backends: [openai],
+    });
+
+    const container = await renderModelSettings();
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const testButton = Array.from(container.querySelectorAll("button")).find(
+      (button) => button.textContent === "models_backend_test",
+    ) as HTMLButtonElement;
+    await act(async () => {
+      testButton.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+
+    const alert = container.querySelector('[role="alert"]');
+    expect(alert?.textContent).toContain("rejected the API key");
+  });
+
+  it("leaves other discovery cards' model chips as plain labels", async () => {
+    const ollama = backend({
+      id: "ollama",
+      label: "Ollama",
+      kind: "ollama",
+      default_model: null,
+      model_discovery: true,
+      discovered_models: [
+        { id: "qwen3-coder", label: "qwen3-coder", context_window_tokens: 64_000, discovered: true },
+      ],
+    });
+    appStore.agentBackends = [ollama];
+    serviceMocks.listAgentBackends.mockResolvedValue({
+      backends: [ollama],
+      default_backend_id: "anthropic",
+      warnings: [],
+    });
+
+    const container = await renderModelSettings();
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(container.textContent).toContain("models_backend_discovered_models");
+    expect(container.textContent).toContain("qwen3-coder");
+    expect(container.querySelectorAll('input[type="checkbox"]')).toHaveLength(0);
+    expect(container.textContent).not.toContain("models_backend_list_add");
+    expect(container.querySelector('input[type="password"]')).not.toBeNull();
   });
 
   it("honors the Claude auth focus target from the Models provider section", async () => {

@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
+import i18n from "../../i18n";
 import type { ToolActivity } from "../../stores/useAppStore";
 import {
   groupHasRunningActivity,
   groupToolActivitiesForDisplay,
+  isFlatMarkerKind,
   skillActivationName,
+  toolBreakdown,
 } from "./toolActivityGroups";
 
 function activity(
@@ -205,5 +208,82 @@ describe("toolActivityGroups", () => {
     expect(skillActivationName(activity("Skill", { inputJson: "not json", summary: "" }))).toBe(
       "Skill",
     );
+  });
+
+  it("rolls consecutive Agent calls into one agents group", () => {
+    const groups = groupToolActivitiesForDisplay([
+      activity("Read"),
+      activity("Agent", { agentDescription: "a" }),
+      activity("Agent", { agentDescription: "b" }),
+      activity("Agent", { agentDescription: "c" }),
+      activity("Bash"),
+    ]);
+    expect(groups.map((group) => [group.kind, group.label])).toEqual([
+      ["tools", "1 tool call"],
+      ["agents", "3 agents"],
+      ["tools", "1 tool call"],
+    ]);
+    expect(groups[1].activities).toHaveLength(3);
+  });
+
+  it("keeps agents separate in inline mode", () => {
+    const groups = groupToolActivitiesForDisplay(
+      [activity("Agent"), activity("Agent")],
+      "inline",
+    );
+    expect(groups.map((group) => group.kind)).toEqual(["agent", "agent"]);
+  });
+
+  it("renders an advisor consultation as its own flat entry between tool runs", () => {
+    const groups = groupToolActivitiesForDisplay([
+      activity("Read"),
+      activity("advisor", { toolUseId: "srvtoolu_01", inputJson: "" }),
+      activity("Edit"),
+    ]);
+
+    expect(groups.map((group) => group.kind)).toEqual(["tools", "advisor", "tools"]);
+    expect(groups[1].key).toBe("advisor:srvtoolu_01");
+    expect(isFlatMarkerKind(groups[1].kind)).toBe(true);
+    expect(isFlatMarkerKind("skill")).toBe(true);
+    expect(isFlatMarkerKind("tools")).toBe(false);
+  });
+});
+
+describe("toolBreakdown", () => {
+  it("counts repeats in first-seen order", () => {
+    expect(
+      toolBreakdown([
+        activity("Read"),
+        activity("Edit"),
+        activity("Read"),
+        activity("Bash"),
+        activity("Read"),
+      ]),
+    ).toBe("Read ×3 · Edit · Bash");
+  });
+
+  it("is empty for a single call and caps distinct names", () => {
+    expect(toolBreakdown([activity("Read")])).toBe("");
+    expect(
+      toolBreakdown(
+        ["A", "B", "C", "D", "E", "F"].map((name) => activity(name)),
+      ),
+    ).toBe("A · B · C · D · +2");
+  });
+
+  it("strips the MCP server prefix", () => {
+    expect(
+      toolBreakdown([
+        activity("mcp__datadog__search"),
+        activity("mcp__datadog__search"),
+      ]),
+    ).toBe("search ×2");
+  });
+});
+
+describe("agents_group_label", () => {
+  it("uses the singular for one agent", () => {
+    expect(i18n.t("chat:agents_group_label", { count: 1, lng: "en" })).toBe("1 agent");
+    expect(i18n.t("chat:agents_group_label", { count: 3, lng: "en" })).toBe("3 agents");
   });
 });

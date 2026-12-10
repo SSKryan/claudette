@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { Brain } from "lucide-react";
+import { useTranslation } from "react-i18next";
+import { Icon } from "../ui";
 import { useTypewriter } from "../../hooks/useTypewriter";
 import { HighlightedPlainText } from "./HighlightedPlainText";
 import styles from "./ThinkingBlock.module.css";
@@ -23,8 +24,9 @@ export function ThinkingBlock({
   inline = false,
   searchQuery,
 }: ThinkingBlockProps) {
+  const { t } = useTranslation("chat");
   const [expanded, setExpanded] = useState(false);
-  const label = isStreaming ? "Thinking…" : "Thinking";
+  const label = isStreaming ? t("thinking_streaming") : t("thinking_chip");
   const queryMatches =
     !!searchQuery && content.toLowerCase().includes(searchQuery.toLowerCase());
   const isExpanded = inline || expanded || queryMatches;
@@ -50,7 +52,7 @@ export function ThinkingBlock({
     return (
       <div className={`${styles.container} ${styles.containerInline}`}>
         <div className={`${styles.header} ${styles.headerInline}`}>
-          <Brain size={14} />
+          <Icon name="thinking" size={14} />
           <span className={styles.label}>{label}</span>
         </div>
         {contentNode}
@@ -68,7 +70,7 @@ export function ThinkingBlock({
         <span className={`${styles.chevron} ${isExpanded ? styles.chevronExpanded : ""}`}>
           ›
         </span>
-        <Brain size={14} />
+        <Icon name="thinking" size={14} />
         <span className={styles.label}>{label}</span>
       </button>
       {isExpanded && contentNode}

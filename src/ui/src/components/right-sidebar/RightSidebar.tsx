@@ -1,5 +1,4 @@
 import {
-  Fragment,
   memo,
   useCallback,
   useEffect,
@@ -7,13 +6,15 @@ import {
   useRef,
   useState,
 } from "react";
+import { useTranslation } from "react-i18next";
+import i18n from "../../i18n";
 import { isAgentBusy } from "../../utils/agentStatus";
 import {
   DIFF_AGENT_RUNNING_INTERVAL_MS,
   IDLE_REFRESH_INTERVAL_MS,
   workspaceRefreshPollingAllowed,
 } from "../../utils/pollingIntervals";
-import { ChevronRight, Undo2, Trash2, Plus, Minus, FilePenLine } from "lucide-react";
+import { Icon } from "../ui";
 import { useAppStore, selectActiveSessionId } from "../../stores/useAppStore";
 import { isPendingPlaceholderWorkspace } from "../../utils/workspaceEnvironment";
 import { useWorkspaceTaskHistory } from "../../hooks/useWorkspaceTaskHistory";
@@ -28,12 +29,13 @@ import {
   unstageFiles,
 } from "../../services/tauri";
 import type { DiffFilesResult } from "../../services/tauri";
-import type { CommitEntry, DiffFile, DiffLayer } from "../../types/diff";
+import type { DiffFile } from "../../types/diff";
 import {
   AttachmentContextMenu,
   type AttachmentContextMenuItem,
 } from "../chat/AttachmentContextMenu";
-import { TaskList } from "./TaskList";
+import { AgentsPanel } from "./AgentsPanel";
+import { ChangesPanel } from "./ChangesPanel";
 import { PrStatusBanner } from "./PrStatusBanner";
 import { FilesPanel } from "../files/FilesPanel";
 import {
@@ -83,11 +85,9 @@ function pruneDiffResultCache(activeWorkspaceIds: Set<string>): void {
   }
 }
 
-function isDiscardableLayer(layer: DiffLayer | undefined): layer is DiscardableLayer {
-  return layer === "unstaged" || layer === "untracked";
-}
-
 export const RightSidebar = memo(function RightSidebar() {
+  const { t } = useTranslation();
+  const { t: tChat } = useTranslation("chat");
   const selectedWorkspaceId = useAppStore((s) => s.selectedWorkspaceId);
   const workspaces = useAppStore((s) => s.workspaces);
   const diffFiles = useAppStore((s) => s.diffFiles);
@@ -470,159 +470,6 @@ export const RightSidebar = memo(function RightSidebar() {
     changesTabVisible,
   ]);
 
-  const statusLabel = (status: string | { Renamed: { from: string } }) => {
-    if (typeof status === "string") {
-      return status === "Added"
-        ? "A"
-        : status === "Modified"
-          ? "M"
-          : "D";
-    }
-    return "R";
-  };
-
-  const statusColor = (status: string | { Renamed: { from: string } }) => {
-    if (typeof status === "string") {
-      return status === "Added"
-        ? "var(--diff-added-text)"
-        : status === "Modified"
-          ? "var(--tool-task)"
-          : "var(--diff-removed-text)";
-    }
-    return "var(--diff-hunk-header)";
-  };
-
-  const renderFileRow = (file: DiffFile, layer?: DiffLayer) => {
-    const isSelected = diffSelectedFile === file.path
-      && (diffSelectedLayer ?? "flat") === (layer ?? "flat");
-    const canDiscard = localGitOpsEnabled && isDiscardableLayer(layer);
-    const canStage = localGitOpsEnabled && (layer === "unstaged" || layer === "untracked");
-    const canUnstage = localGitOpsEnabled && layer === "staged";
-    // Deleted files don't exist on disk regardless of layer (staged deletions
-    // are already removed by `git rm`; committed deletions are gone from HEAD).
-    const canOpenSource = selectedWorkspaceId != null && file.status !== "Deleted";
-
-    const handleContextMenu = (e: React.MouseEvent) => {
-      if (!canDiscard) return;
-      e.preventDefault();
-      e.stopPropagation();
-      setContextMenu({ x: e.clientX, y: e.clientY, file, layer });
-    };
-
-    const handleDiscardClick = (e: React.MouseEvent) => {
-      e.stopPropagation();
-      if (!canDiscard) return;
-      setDiscardTarget({ file, layer });
-    };
-
-    const handleStageClick = (e: React.MouseEvent) => {
-      e.stopPropagation();
-      if (!canStage || gitOpInFlight) return;
-      performStage(file.path).catch((err) => {
-        console.error("Failed to stage file:", err);
-      });
-    };
-
-    const handleUnstageClick = (e: React.MouseEvent) => {
-      e.stopPropagation();
-      if (!canUnstage || gitOpInFlight) return;
-      performUnstage(file.path).catch((err) => {
-        console.error("Failed to unstage file:", err);
-      });
-    };
-
-    const handleOpenClick = (e: React.MouseEvent) => {
-      e.stopPropagation();
-      if (!canOpenSource || !selectedWorkspaceId) return;
-      openFileTab(selectedWorkspaceId, file.path);
-    };
-
-    return (
-    <div
-      key={`${layer ?? "flat"}-${file.path}`}
-      className={`${styles.file} ${isSelected ? styles.fileSelected : ""}`}
-      onClick={() => {
-        if (selectedWorkspaceId) {
-          openDiffTab(selectedWorkspaceId, file.path, layer);
-          setDiffSelectedCommitHash(null);
-        }
-      }}
-      onContextMenu={handleContextMenu}
-    >
-      <span
-        className={styles.status}
-        style={{ color: statusColor(file.status) }}
-      >
-        {statusLabel(file.status)}
-      </span>
-      <span className={styles.path}>{file.path}</span>
-      {(file.additions != null || file.deletions != null) && (
-        <span className={styles.stats}>
-          {file.additions != null && (
-            <span className={styles.additions}>+{file.additions}</span>
-          )}
-          {file.deletions != null && (
-            <span className={styles.deletions}>-{file.deletions}</span>
-          )}
-        </span>
-      )}
-      <span className={styles.rowActions}>
-        {canOpenSource && (
-          <button
-            type="button"
-            className={styles.rowAction}
-            onClick={handleOpenClick}
-            title="Open in editor"
-            aria-label="Open in editor"
-          >
-            <FilePenLine size={12} />
-          </button>
-        )}
-        {canStage && (
-          <button
-            type="button"
-            className={styles.rowAction}
-            onClick={handleStageClick}
-            disabled={gitOpInFlight}
-            title="Stage"
-            aria-label="Stage"
-          >
-            <Plus size={12} />
-          </button>
-        )}
-        {canUnstage && (
-          <button
-            type="button"
-            className={styles.rowAction}
-            onClick={handleUnstageClick}
-            disabled={gitOpInFlight}
-            title="Unstage"
-            aria-label="Unstage"
-          >
-            <Minus size={12} />
-          </button>
-        )}
-        {canDiscard && (
-          <button
-            type="button"
-            className={`${styles.rowAction} ${styles.rowActionDanger}`}
-            onClick={handleDiscardClick}
-            disabled={gitOpInFlight}
-            title={layer === "untracked" ? "Delete" : "Discard changes"}
-            aria-label={layer === "untracked" ? "Delete" : "Discard changes"}
-          >
-            {layer === "untracked" ? (
-              <Trash2 size={12} />
-            ) : (
-              <Undo2 size={12} />
-            )}
-          </button>
-        )}
-      </span>
-    </div>
-    );
-  };
-
   // Wraps a stage/unstage/discard body so concurrent invocations are blocked
   // (the in-flight flag also dims every action button) and the resulting
   // diff reload is dropped if the user switched workspaces while git was
@@ -742,13 +589,6 @@ export const RightSidebar = memo(function RightSidebar() {
     [runIndexOp, clearSelectionIfAffected, worktreePath],
   );
 
-  // Determine if we have grouped data to show
-  const hasGrouped = diffStagedFiles &&
-    (diffStagedFiles.committed.length > 0 ||
-     diffStagedFiles.staged.length > 0 ||
-     diffStagedFiles.unstaged.length > 0 ||
-     diffStagedFiles.untracked.length > 0);
-
   return (
     <div className={styles.panel}>
       <PrStatusBanner />
@@ -757,13 +597,13 @@ export const RightSidebar = memo(function RightSidebar() {
           className={`${styles.tab} ${activeTab === "files" ? styles.tabActive : ""}`}
           onClick={() => setActiveTab("files")}
         >
-          Files
+          {t("rs_tab_files")}
         </button>
         <button
           className={`${styles.tab} ${activeTab === "changes" ? styles.tabActive : ""}`}
           onClick={() => setActiveTab("changes")}
         >
-          Changes
+          {t("rs_tab_changes")}
           {diffFiles.length > 0 && (
             <span className={styles.tabBadge}>{diffFiles.length}</span>
           )}
@@ -772,7 +612,8 @@ export const RightSidebar = memo(function RightSidebar() {
           className={`${styles.tab} ${activeTab === "tasks" ? styles.tabActive : ""}`}
           onClick={() => setActiveTab("tasks")}
         >
-          Tasks
+          {/* Labelled "Agents"; the stored tab id stays `tasks`. */}
+          {tChat("rail_tab_agents")}
           {taskCount > 0 && (
             <span className={styles.tabBadge}>{taskCount}</span>
           )}
@@ -782,103 +623,64 @@ export const RightSidebar = memo(function RightSidebar() {
       {activeTab === "files" && <FilesPanel />}
 
       {activeTab === "changes" && (
-        <>
-          <div className={styles.list}>
-            {diffFiles.length === 0 && diffLoading ? (
-              <div className={styles.empty}>Loading...</div>
-            ) : diffFiles.length === 0 ? (
-              <div className={styles.empty}>No changes</div>
-            ) : hasGrouped ? (
-              // Key the group block on the active workspace so per-group
-              // collapse state (held in FileGroup's local useState) resets
-              // when the user switches workspaces — otherwise expanding
-              // "Committed" in workspace A would carry into workspace B.
-              <Fragment key={selectedWorkspaceId ?? ""}>
-                <FileGroup
-                  label="Staged"
-                  files={diffStagedFiles!.staged}
-                  layer="staged"
-                  accentColor="var(--accent-dim)"
-                  renderFileRow={renderFileRow}
-                  onUnstageAll={
-                    localGitOpsEnabled
-                      ? () => {
-                          performUnstageAll(diffStagedFiles!.staged).catch((err) => {
-                            console.error("Failed to unstage all files:", err);
-                          });
-                        }
-                      : undefined
-                  }
-                  disabled={gitOpInFlight}
-                />
-                <FileGroup
-                  label="Unstaged"
-                  files={diffStagedFiles!.unstaged}
-                  layer="unstaged"
-                  accentColor="var(--tool-task)"
-                  renderFileRow={renderFileRow}
-                  onStageAll={
-                    localGitOpsEnabled
-                      ? () => {
-                          performStageAll(diffStagedFiles!.unstaged).catch((err) => {
-                            console.error("Failed to stage all files:", err);
-                          });
-                        }
-                      : undefined
-                  }
-                  onDiscardAll={
-                    localGitOpsEnabled
-                      ? () =>
-                          setBulkDiscardTarget({
-                            files: diffStagedFiles!.unstaged,
-                            layer: "unstaged",
-                          })
-                      : undefined
-                  }
-                  disabled={gitOpInFlight}
-                />
-                <FileGroup
-                  label="Untracked"
-                  files={diffStagedFiles!.untracked}
-                  layer="untracked"
-                  accentColor="var(--text-dim)"
-                  renderFileRow={renderFileRow}
-                />
-                <FileGroup
-                  label="Committed"
-                  files={diffStagedFiles!.committed}
-                  layer="committed"
-                  accentColor="var(--diff-added-text)"
-                  renderFileRow={renderFileRow}
-                />
-                {commitHistory && commitHistory.length > 0 && (
-                  <CommitGroup
-                    commits={commitHistory}
-                    selectedFile={diffSelectedFile}
-                    selectedCommitHash={diffSelectedCommitHash}
-                    selectedWorkspaceId={selectedWorkspaceId}
-                    openFileTab={openFileTab}
-                    onFileClick={(file, commitHash) => {
-                      if (selectedWorkspaceId) {
-                        openDiffTab(selectedWorkspaceId, file.path, "committed");
-                        setDiffSelectedCommitHash(commitHash);
-                      }
-                    }}
-                  />
-                )}
-              </Fragment>
-            ) : (
-              // Fallback: flat list (remote server without staged_files)
-              diffFiles.map((file) => renderFileRow(file))
-            )}
-          </div>
-        </>
+        <ChangesPanel
+          workspaceId={selectedWorkspaceId}
+          diffFiles={diffFiles}
+          diffStagedFiles={diffStagedFiles}
+          diffLoading={diffLoading}
+          commitHistory={commitHistory}
+          diffSelectedFile={diffSelectedFile}
+          diffSelectedLayer={diffSelectedLayer}
+          diffSelectedCommitHash={diffSelectedCommitHash}
+          localGitOpsEnabled={localGitOpsEnabled}
+          gitOpInFlight={gitOpInFlight}
+          onOpenDiff={(path, layer) => {
+            if (selectedWorkspaceId) {
+              openDiffTab(selectedWorkspaceId, path, layer);
+              setDiffSelectedCommitHash(null);
+            }
+          }}
+          onOpenCommitFile={(file, commitHash) => {
+            if (selectedWorkspaceId) {
+              openDiffTab(selectedWorkspaceId, file.path, "committed");
+              setDiffSelectedCommitHash(commitHash);
+            }
+          }}
+          onOpenFile={(path) => {
+            if (selectedWorkspaceId) openFileTab(selectedWorkspaceId, path);
+          }}
+          onStage={(path) => {
+            performStage(path).catch((err) => {
+              console.error("Failed to stage file:", err);
+            });
+          }}
+          onUnstage={(path) => {
+            performUnstage(path).catch((err) => {
+              console.error("Failed to unstage file:", err);
+            });
+          }}
+          onStageAll={(files) => {
+            performStageAll(files).catch((err) => {
+              console.error("Failed to stage all files:", err);
+            });
+          }}
+          onUnstageAll={(files) => {
+            performUnstageAll(files).catch((err) => {
+              console.error("Failed to unstage all files:", err);
+            });
+          }}
+          onRequestDiscard={(file, layer) => setDiscardTarget({ file, layer })}
+          onRequestBulkDiscard={(files, layer) => setBulkDiscardTarget({ files, layer })}
+          onDiscardContextMenu={(x, y, file, layer) =>
+            setContextMenu({ x, y, file, layer })
+          }
+        />
       )}
 
       {activeTab === "tasks" && (
         selectedWorkspaceId
-          ? <TaskList taskHistory={taskHistory} />
-          : <div className={styles.list}><div className={styles.empty}>No workspace selected</div></div>
+          ? <AgentsPanel workspaceId={selectedWorkspaceId} taskHistory={taskHistory} />
+          : <div className={styles.list}><div className={styles.empty}>{t("rs_no_workspace")}</div></div>
       )}
 
       {contextMenu && (
@@ -922,242 +724,9 @@ function buildDiscardMenuItems(
   const isUntracked = layer === "untracked";
   return [
     {
-      label: isUntracked ? "Delete file…" : "Discard changes…",
-      icon: isUntracked ? <Trash2 size={14} /> : <Undo2 size={14} />,
+      label: isUntracked ? i18n.t("rs_delete_file_menu") : i18n.t("rs_discard_changes_menu"),
+      icon: isUntracked ? <Icon name="delete" size={14} /> : <Icon name="undo" size={14} />,
       onSelect: onDiscard,
     },
   ];
-}
-
-function FileGroup({
-  label,
-  files,
-  layer,
-  accentColor,
-  renderFileRow,
-  onStageAll,
-  onUnstageAll,
-  onDiscardAll,
-  disabled,
-}: {
-  label: string;
-  files: DiffFile[];
-  layer: DiffLayer;
-  accentColor: string;
-  renderFileRow: (file: DiffFile, layer?: DiffLayer) => React.ReactElement;
-  onStageAll?: () => void;
-  onUnstageAll?: () => void;
-  onDiscardAll?: () => void;
-  disabled?: boolean;
-}) {
-  const [collapsed, setCollapsed] = useState(layer === "committed");
-
-  if (files.length === 0) return null;
-
-  const hasActions = onStageAll != null || onUnstageAll != null || onDiscardAll != null;
-
-  return (
-    <div
-      className={styles.fileGroup}
-      style={{ borderLeftColor: accentColor }}
-    >
-      <div className={styles.groupHeader}>
-        <button
-          type="button"
-          className={styles.groupToggle}
-          onClick={() => setCollapsed(!collapsed)}
-        >
-          <ChevronRight
-            size={12}
-            className={`${styles.groupChevron} ${!collapsed ? styles.groupChevronOpen : ""}`}
-          />
-          <span className={styles.groupLabel}>{label}</span>
-          <span className={styles.groupCount}>{files.length}</span>
-        </button>
-        {hasActions && (
-          <span className={styles.groupActions}>
-            {onStageAll && (
-              <button
-                type="button"
-                className={styles.groupAction}
-                onClick={onStageAll}
-                disabled={disabled}
-                title="Stage all"
-                aria-label="Stage all"
-              >
-                <Plus size={12} />
-              </button>
-            )}
-            {onUnstageAll && (
-              <button
-                type="button"
-                className={styles.groupAction}
-                onClick={onUnstageAll}
-                disabled={disabled}
-                title="Unstage all"
-                aria-label="Unstage all"
-              >
-                <Minus size={12} />
-              </button>
-            )}
-            {onDiscardAll && (
-              <button
-                type="button"
-                className={`${styles.groupAction} ${styles.groupActionDanger}`}
-                onClick={onDiscardAll}
-                disabled={disabled}
-                title="Discard all"
-                aria-label="Discard all"
-              >
-                <Undo2 size={12} />
-              </button>
-            )}
-          </span>
-        )}
-      </div>
-      {!collapsed && files.map((file) => renderFileRow(file, layer))}
-    </div>
-  );
-}
-
-function formatRelativeDate(isoDate: string): string {
-  const date = new Date(isoDate);
-  const now = new Date();
-  const diffMs = now.getTime() - date.getTime();
-  const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
-  if (diffDays === 0) return "today";
-  if (diffDays === 1) return "yesterday";
-  if (diffDays < 7) return `${diffDays}d`;
-  if (diffDays < 30) return `${Math.floor(diffDays / 7)}w`;
-  if (diffDays < 365) return `${Math.floor(diffDays / 30)}mo`;
-  return `${Math.floor(diffDays / 365)}y`;
-}
-
-function CommitGroup({
-  commits,
-  selectedFile,
-  selectedCommitHash,
-  selectedWorkspaceId,
-  openFileTab,
-  onFileClick,
-}: {
-  commits: CommitEntry[];
-  selectedFile: string | null;
-  selectedCommitHash: string | null;
-  selectedWorkspaceId: string | null;
-  openFileTab: (workspaceId: string, path: string) => void;
-  onFileClick: (file: DiffFile, commitHash: string) => void;
-}) {
-  const [collapsed, setCollapsed] = useState(true);
-  const [expandedHashes, setExpandedHashes] = useState<Record<string, boolean>>({});
-
-  const toggleCommit = (hash: string) => {
-    setExpandedHashes((prev) => ({ ...prev, [hash]: !prev[hash] }));
-  };
-
-  return (
-    <div
-      className={styles.fileGroup}
-      style={{ borderLeftColor: "var(--diff-added-text)" }}
-    >
-      <button
-        className={styles.groupHeader}
-        onClick={() => setCollapsed(!collapsed)}
-      >
-        <ChevronRight
-          size={12}
-          className={`${styles.groupChevron} ${!collapsed ? styles.groupChevronOpen : ""}`}
-        />
-        <span className={styles.groupLabel}>Commits</span>
-        <span className={styles.groupCount}>{commits.length}</span>
-      </button>
-      {!collapsed &&
-        commits.map((commit) => (
-          <div key={commit.hash} className={styles.commitItem}>
-            <button
-              className={`${styles.commitRow} ${selectedCommitHash === commit.hash && expandedHashes[commit.hash] ? styles.commitRowActive : ""}`}
-              onClick={() => toggleCommit(commit.hash)}
-            >
-              <ChevronRight
-                size={10}
-                className={`${styles.commitChevron} ${expandedHashes[commit.hash] ? styles.groupChevronOpen : ""}`}
-              />
-              <span className={styles.commitHash}>{commit.short_hash}</span>
-              <span className={styles.commitSubject}>{commit.subject}</span>
-              <span className={styles.commitDate}>{formatRelativeDate(commit.date)}</span>
-            </button>
-            {expandedHashes[commit.hash] && (
-              <div className={styles.commitFiles}>
-                {commit.files.length === 0 ? (
-                  <div className={styles.commitNoFiles}>no file changes</div>
-                ) : (
-                  commit.files.map((file) => {
-                    const isSelected =
-                      selectedFile === file.path &&
-                      selectedCommitHash === commit.hash;
-                    const canOpen = selectedWorkspaceId != null && file.status !== "Deleted";
-                    return (
-                      <div
-                        key={file.path}
-                        className={`${styles.file} ${styles.commitFileRow} ${isSelected ? styles.fileSelected : ""}`}
-                        onClick={() => onFileClick(file, commit.hash)}
-                      >
-                        <span
-                          className={styles.status}
-                          style={{
-                            color:
-                              typeof file.status === "string"
-                                ? file.status === "Added"
-                                  ? "var(--diff-added-text)"
-                                  : file.status === "Modified"
-                                    ? "var(--tool-task)"
-                                    : "var(--diff-removed-text)"
-                                : "var(--diff-hunk-header)",
-                          }}
-                        >
-                          {typeof file.status === "string"
-                            ? file.status === "Added"
-                              ? "A"
-                              : file.status === "Modified"
-                                ? "M"
-                                : "D"
-                            : "R"}
-                        </span>
-                        <span className={styles.path}>{file.path}</span>
-                        {(file.additions != null || file.deletions != null) && (
-                          <span className={styles.stats}>
-                            {file.additions != null && (
-                              <span className={styles.additions}>+{file.additions}</span>
-                            )}
-                            {file.deletions != null && (
-                              <span className={styles.deletions}>-{file.deletions}</span>
-                            )}
-                          </span>
-                        )}
-                        <span className={styles.rowActions}>
-                          {canOpen && (
-                            <button
-                              type="button"
-                              className={styles.rowAction}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                openFileTab(selectedWorkspaceId, file.path);
-                              }}
-                              title="Open in editor"
-                              aria-label="Open in editor"
-                            >
-                              <FilePenLine size={12} />
-                            </button>
-                          )}
-                        </span>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-            )}
-          </div>
-        ))}
-    </div>
-  );
 }

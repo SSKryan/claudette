@@ -6,6 +6,16 @@ import { makeUnloadedBuffer, fileBufferKey } from "../stores/slices/fileTreeSlic
 import type { UnifiedTabEntry } from "../components/chat/sessionTabsLogic";
 import type { DiffFileTab, DiffLayer, TerminalPaneNode, Workspace } from "../types";
 import type { DiffSelection } from "../types/diff";
+import {
+  normalizeRepoFilter,
+  parseSidebarGroupBy,
+  parseSidebarRepoFilter,
+  parseSidebarSortBy,
+  SIDEBAR_GROUP_KEYS,
+  type SidebarGroupBy,
+  type SidebarRepoFilter,
+  type SidebarSortBy,
+} from "../utils/sidebarView";
 
 const VIEW_STATE_KEY = "view:state";
 const VIEW_STATE_VERSION = 1;
@@ -24,19 +34,9 @@ const LEGACY_KEYS = {
 } as const;
 
 const RIGHT_SIDEBAR_TABS = ["files", "changes", "tasks"] as const;
-const SIDEBAR_GROUP_BYS = ["status", "repo"] as const;
 const DIFF_LAYERS = ["committed", "staged", "unstaged", "untracked"] as const;
-const STATUS_GROUP_KEYS = [
-  "status:merged",
-  "status:in-review",
-  "status:draft",
-  "status:in-progress",
-  "status:closed",
-  "status:archived",
-] as const;
 
 type RightSidebarTab = (typeof RIGHT_SIDEBAR_TABS)[number];
-type SidebarGroupBy = (typeof SIDEBAR_GROUP_BYS)[number];
 
 export interface PersistedViewStateV1 {
   version: 1;
@@ -48,10 +48,17 @@ export interface PersistedViewStateV1 {
   terminalHeight: number;
   composerHeight: number;
   rightSidebarTab: RightSidebarTab;
+  /** The previous release wrote "status" / "repo"; read as "pr" / "project". */
   sidebarGroupBy: SidebarGroupBy;
-  sidebarRepoFilter: string;
+  sidebarSortBy: SidebarSortBy;
+  /** "all" or a list of repo ids. The previous release wrote "all" or one id. */
+  sidebarRepoFilter: SidebarRepoFilter;
   sidebarShowArchived: boolean;
   sidebarShowTurnCount: boolean;
+  sidebarShowPrTag: boolean;
+  sidebarShowBranch: boolean;
+  sidebarHideSleeping: boolean;
+  sidebarHideBaseBranch: boolean;
   selectedWorkspaceId: string | null;
   selectedSessionIdByWorkspaceId: Record<string, string>;
   repoCollapsed: Record<string, boolean>;
@@ -64,6 +71,10 @@ export interface PersistedViewStateV1 {
   diffSelectionByWorkspace: Record<string, DiffSelection>;
   tabOrderByWorkspace: Record<string, UnifiedTabEntry[]>;
   activeTerminalTabId: Record<string, number | null>;
+  /** Terminal tab ids opened into each workspace's tab strip. Absent in
+   *  state written before terminals moved into the strip; read as `{}`, so
+   *  terminal rows from that era stay out of the strip until opened. */
+  revealedTerminalTabIds: Record<string, number[]>;
   terminalPaneTrees: Record<number, TerminalPaneNode>;
   activeTerminalPaneId: Record<number, string>;
 }
@@ -169,12 +180,6 @@ function parseRightSidebarTab(value: unknown, fallback: RightSidebarTab): RightS
     : fallback;
 }
 
-function parseSidebarGroupBy(value: unknown, fallback: SidebarGroupBy): SidebarGroupBy {
-  return typeof value === "string" && (SIDEBAR_GROUP_BYS as readonly string[]).includes(value)
-    ? (value as SidebarGroupBy)
-    : fallback;
-}
-
 function parseDiffLayer(value: unknown): DiffLayer | null {
   if (value === null) return null;
   return typeof value === "string" && (DIFF_LAYERS as readonly string[]).includes(value)
@@ -197,6 +202,13 @@ function parseTabOrderEntry(value: unknown): UnifiedTabEntry | null {
   }
   if (value.kind === "file" && typeof value.path === "string") {
     return { kind: "file", path: value.path };
+  }
+  if (
+    value.kind === "terminal" &&
+    typeof value.terminalTabId === "number" &&
+    Number.isInteger(value.terminalTabId)
+  ) {
+    return { kind: "terminal", terminalTabId: value.terminalTabId };
   }
   return null;
 }
@@ -274,6 +286,18 @@ function parseActiveTerminalTabId(value: unknown): Record<string, number | null>
   return out;
 }
 
+function parseRevealedTerminalTabIds(value: unknown): Record<string, number[]> {
+  if (!isObject(value)) return {};
+  const out: Record<string, number[]> = {};
+  for (const [workspaceId, ids] of Object.entries(value)) {
+    if (!Array.isArray(ids)) continue;
+    out[workspaceId] = ids.filter(
+      (id): id is number => typeof id === "number" && Number.isInteger(id) && id > 0,
+    );
+  }
+  return out;
+}
+
 function parseTerminalPaneNode(value: unknown): TerminalPaneNode | null {
   if (!isObject(value) || typeof value.id !== "string" || typeof value.kind !== "string") {
     return null;
@@ -316,7 +340,7 @@ function parseTerminalPaneTrees(value: unknown): Record<number, TerminalPaneNode
   return out;
 }
 
-function parsePersistedViewState(raw: string | null): PersistedViewState | null {
+export function parsePersistedViewState(raw: string | null): PersistedViewState | null {
   if (!raw) return null;
   let parsed: unknown;
   try {
@@ -338,12 +362,21 @@ function parsePersistedViewState(raw: string | null): PersistedViewState | null 
     terminalHeight: clampNumber(parsed.terminalHeight, 100, 800, 300),
     composerHeight: clampNumber(parsed.composerHeight, 52, 1200, 52),
     rightSidebarTab: parseRightSidebarTab(parsed.rightSidebarTab, "files"),
-    sidebarGroupBy: parseSidebarGroupBy(parsed.sidebarGroupBy, "repo"),
-    sidebarRepoFilter: typeof parsed.sidebarRepoFilter === "string" ? parsed.sidebarRepoFilter : "all",
+    sidebarGroupBy: parseSidebarGroupBy(parsed.sidebarGroupBy),
+    sidebarSortBy: parseSidebarSortBy(parsed.sidebarSortBy),
+    sidebarRepoFilter: parseSidebarRepoFilter(parsed.sidebarRepoFilter),
     sidebarShowArchived:
       typeof parsed.sidebarShowArchived === "boolean" ? parsed.sidebarShowArchived : false,
     sidebarShowTurnCount:
       typeof parsed.sidebarShowTurnCount === "boolean" ? parsed.sidebarShowTurnCount : false,
+    sidebarShowPrTag:
+      typeof parsed.sidebarShowPrTag === "boolean" ? parsed.sidebarShowPrTag : true,
+    sidebarShowBranch:
+      typeof parsed.sidebarShowBranch === "boolean" ? parsed.sidebarShowBranch : true,
+    sidebarHideSleeping:
+      typeof parsed.sidebarHideSleeping === "boolean" ? parsed.sidebarHideSleeping : false,
+    sidebarHideBaseBranch:
+      typeof parsed.sidebarHideBaseBranch === "boolean" ? parsed.sidebarHideBaseBranch : false,
     selectedWorkspaceId:
       typeof parsed.selectedWorkspaceId === "string" || parsed.selectedWorkspaceId === null
         ? parsed.selectedWorkspaceId
@@ -363,6 +396,7 @@ function parsePersistedViewState(raw: string | null): PersistedViewState | null 
     diffSelectionByWorkspace: parseDiffSelectionByWorkspace(parsed.diffSelectionByWorkspace),
     tabOrderByWorkspace: parseTabOrderByWorkspace(parsed.tabOrderByWorkspace),
     activeTerminalTabId: parseActiveTerminalTabId(parsed.activeTerminalTabId),
+    revealedTerminalTabIds: parseRevealedTerminalTabIds(parsed.revealedTerminalTabIds),
     terminalPaneTrees: parseTerminalPaneTrees(parsed.terminalPaneTrees),
     activeTerminalPaneId: isStringRecord(parsed.activeTerminalPaneId)
       ? parsed.activeTerminalPaneId
@@ -421,7 +455,10 @@ function filterTabOrderEntries(
   const fileSet = new Set(fileTabs);
   const diffSet = new Set(diffTabs.map(diffTabKey));
   return entries.filter((entry) => {
-    if (entry.kind === "session") return true;
+    // Sessions and terminal tabs load after view state, so their entries
+    // are kept here and reconciled against the live tabs when the strip
+    // renders (`buildWorkspaceTabNavEntries` drops ones that are gone).
+    if (entry.kind === "session" || entry.kind === "terminal") return true;
     if (entry.kind === "file") return fileSet.has(entry.path);
     return diffSet.has(diffTabKey(entry));
   });
@@ -449,16 +486,24 @@ export function buildPersistedViewState(state: AppState): PersistedViewStateV1 {
     version: 1,
     sidebarVisible: state.sidebarVisible,
     rightSidebarVisible: state.rightSidebarVisible,
-    terminalPanelVisible: state.terminalPanelVisible,
+    // The bottom terminal panel is gone (terminals are tabs in the strip).
+    // The key stays in the format so an older build reading this state
+    // still parses it; it opens with its panel closed.
+    terminalPanelVisible: false,
     sidebarWidth: state.sidebarWidth,
     rightSidebarWidth: state.rightSidebarWidth,
     terminalHeight: state.terminalHeight,
     composerHeight: state.composerHeight,
     rightSidebarTab: "files",
     sidebarGroupBy: state.sidebarGroupBy,
+    sidebarSortBy: state.sidebarSortBy,
     sidebarRepoFilter: state.sidebarRepoFilter,
     sidebarShowArchived: state.sidebarShowArchived,
     sidebarShowTurnCount: state.sidebarShowTurnCount,
+    sidebarShowPrTag: state.sidebarShowPrTag,
+    sidebarShowBranch: state.sidebarShowBranch,
+    sidebarHideSleeping: state.sidebarHideSleeping,
+    sidebarHideBaseBranch: state.sidebarHideBaseBranch,
     selectedWorkspaceId: state.selectedWorkspaceId,
     selectedSessionIdByWorkspaceId: state.selectedSessionIdByWorkspaceId,
     repoCollapsed: state.repoCollapsed,
@@ -471,6 +516,7 @@ export function buildPersistedViewState(state: AppState): PersistedViewStateV1 {
     diffSelectionByWorkspace,
     tabOrderByWorkspace: state.tabOrderByWorkspace,
     activeTerminalTabId: state.activeTerminalTabId,
+    revealedTerminalTabIds: state.revealedTerminalTabIds,
     terminalPaneTrees,
     activeTerminalPaneId: state.activeTerminalPaneId,
   };
@@ -480,7 +526,6 @@ async function loadLegacyPanelState(): Promise<Partial<AppState>> {
   const [
     sbVis,
     rsbVis,
-    termVis,
     sbW,
     rsbW,
     termH,
@@ -489,7 +534,6 @@ async function loadLegacyPanelState(): Promise<Partial<AppState>> {
   ] = await Promise.all([
     getAppSetting(LEGACY_KEYS.sidebarVisible),
     getAppSetting(LEGACY_KEYS.rightSidebarVisible),
-    getAppSetting(LEGACY_KEYS.terminalPanelVisible),
     getAppSetting(LEGACY_KEYS.sidebarWidth),
     getAppSetting(LEGACY_KEYS.rightSidebarWidth),
     getAppSetting(LEGACY_KEYS.terminalHeight),
@@ -502,17 +546,14 @@ async function loadLegacyPanelState(): Promise<Partial<AppState>> {
   if (sbVisB !== null) updates.sidebarVisible = sbVisB;
   const rsbVisB = parseBool(rsbVis);
   if (rsbVisB !== null) updates.rightSidebarVisible = rsbVisB;
-  const termVisB = parseBool(termVis);
-  if (termVisB !== null) updates.terminalPanelVisible = termVisB;
   const sbWN = parseClampedInt(sbW, 150, 600);
   if (sbWN !== null) updates.sidebarWidth = sbWN;
   const rsbWN = parseClampedInt(rsbW, 150, 600);
   if (rsbWN !== null) updates.rightSidebarWidth = rsbWN;
   const termHN = parseClampedInt(termH, 100, 800);
   if (termHN !== null) updates.terminalHeight = termHN;
-  if (sbGroup && (SIDEBAR_GROUP_BYS as readonly string[]).includes(sbGroup)) {
-    updates.sidebarGroupBy = sbGroup as SidebarGroupBy;
-  }
+  // Legacy "status" / "repo" map to "pr" / "project"; anything else is the default.
+  if (sbGroup) updates.sidebarGroupBy = parseSidebarGroupBy(sbGroup);
   const sbArchB = parseBool(sbArch);
   if (sbArchB !== null) updates.sidebarShowArchived = sbArchB;
   return updates;
@@ -530,7 +571,7 @@ export function applyPersistedViewState(
       .filter((workspace) => workspace.status === "Active")
       .map((workspace) => workspace.repository_id),
   );
-  const validStatusGroupKeys = new Set<string>(STATUS_GROUP_KEYS);
+  const validStatusGroupKeys = new Set<string>(SIDEBAR_GROUP_KEYS);
   const selectedWorkspaceId =
     persisted.selectedWorkspaceId && activeWorkspaceIds.has(persisted.selectedWorkspaceId)
       ? persisted.selectedWorkspaceId
@@ -596,18 +637,24 @@ export function applyPersistedViewState(
   useAppStore.setState({
     sidebarVisible: persisted.sidebarVisible,
     rightSidebarVisible: persisted.rightSidebarVisible,
-    terminalPanelVisible: persisted.terminalPanelVisible,
     sidebarWidth: persisted.sidebarWidth,
     rightSidebarWidth: persisted.rightSidebarWidth,
     terminalHeight: persisted.terminalHeight,
     composerHeight: persisted.composerHeight,
     sidebarGroupBy: persisted.sidebarGroupBy,
+    sidebarSortBy: persisted.sidebarSortBy,
     sidebarRepoFilter:
-      persisted.sidebarRepoFilter === "all" || activeRepositoryIds.has(persisted.sidebarRepoFilter)
-        ? persisted.sidebarRepoFilter
-        : "all",
+      persisted.sidebarRepoFilter === "all"
+        ? "all"
+        : normalizeRepoFilter(
+            persisted.sidebarRepoFilter.filter((id) => activeRepositoryIds.has(id)),
+          ),
     sidebarShowArchived: persisted.sidebarShowArchived,
     sidebarShowTurnCount: persisted.sidebarShowTurnCount,
+    sidebarShowPrTag: persisted.sidebarShowPrTag,
+    sidebarShowBranch: persisted.sidebarShowBranch,
+    sidebarHideSleeping: persisted.sidebarHideSleeping,
+    sidebarHideBaseBranch: persisted.sidebarHideBaseBranch,
     selectedWorkspaceId,
     selectedSessionIdByWorkspaceId: filteredRecord(
       persisted.selectedSessionIdByWorkspaceId,
@@ -641,6 +688,7 @@ export function applyPersistedViewState(
     diffPreviewError: null,
     tabOrderByWorkspace,
     activeTerminalTabId: filteredRecord(persisted.activeTerminalTabId, activeWorkspaceIds),
+    revealedTerminalTabIds: filteredRecord(persisted.revealedTerminalTabIds, activeWorkspaceIds),
     terminalPaneTrees,
     activeTerminalPaneId,
   });

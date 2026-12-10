@@ -1,7 +1,11 @@
 import { useEffect, useRef } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { useAppStore } from "../stores/useAppStore";
-import { findToolActivity } from "../stores/findToolActivity";
+import {
+  findToolActivity,
+  findToolActivityWhere,
+} from "../stores/findToolActivity";
+import { noteAgentTaskEvent, pruneForegroundAgentTasks } from "../utils/liveAgentTasks";
 import { collectInFlightWorkflows } from "../stores/inFlightWorkflows";
 import {
   FAILED_BACKGROUND_TASK_STATUS,
@@ -14,6 +18,7 @@ import {
   loadChatHistory,
   saveTurnToolActivities,
   updateTurnToolActivityProgress,
+  updateTurnAgentActivity,
   setSessionCliInvocation,
 } from "../services/tauri";
 import type { AgentStreamPayload } from "../types/agent-events";
@@ -36,19 +41,30 @@ import {
   clearBlockToolsForSession,
 } from "./blockToolMap";
 import { debugChat } from "../utils/chatDebug";
+import { StreamDeltaBuffer } from "./streamDeltaBuffer";
+import { makeChatMessage } from "../utils/chatMessage";
+import { shouldSuppressFactoryUnread } from "../utils/factoryNotifications";
 import { extractLatestCallUsage } from "../utils/extractLatestCallUsage";
 import { buildCompactionSentinel } from "../utils/compactionSentinel";
 import { pickMeterUsageFromResult } from "./pickMeterUsageFromResult";
 import { setPlanModeAndPersist } from "../components/chat/planModePersistence";
+import { applyAdvisorBlocks, type AdvisorActivityOps } from "./advisorStream";
+import {
+  createStoreSubagentModelTracker,
+  type SubagentModelTracker,
+} from "./subagentModelTracking";
 import {
   applyCommandLineEvent,
   approvalDetailValue,
   extractAssistantMessageParts,
   firstApprovalDetailString,
   initialToolInputJson,
+  isSubagentTranscriptEvent,
+  parseAcpApprovalOptions,
 } from "./useAgentStreamLogic";
 import {
   clearPromptStartTimeIfWorkspaceIdle,
+  isRunningBackgroundTask,
   syncWorkspaceTurnStatus,
 } from "../components/chat/chatTurnLifecycle";
 
@@ -209,6 +225,231 @@ function resolveNeverStartedWorkflow(
   );
 }
 
+/**
+ * `reapInFlightWorkflows` for subagents: once the session's CLI process has
+ * exited, no `SubagentStop` can arrive, so an `Agent` still reading as
+ * running (a stopped turn, a crash, a background subagent cut off) would
+ * spin forever and replay that way after reload.
+ *
+ * Deliberately narrow: only an explicit `running` / `starting` status is
+ * reaped. Historical Agent rows with a null status (saved before task
+ * events were tracked) must not be rewritten as stopped on every exit.
+ */
+function reapInFlightAgents(
+  sessionId: string,
+  updateToolActivity: (
+    sessionId: string,
+    toolUseId: string,
+    updates: Partial<ToolActivity>,
+  ) => void,
+): void {
+  const state = useAppStore.getState();
+  const candidates = [
+    ...(state.toolActivities[sessionId] ?? []),
+    ...(state.completedTurns[sessionId] ?? []).flatMap((t) => t.activities),
+  ].filter((a) => {
+    if (a.toolName !== "Agent") return false;
+    const status = (a.agentStatus ?? "").toLowerCase();
+    return status === "running" || status === "starting";
+  });
+  for (const activity of candidates) {
+    updateToolActivity(sessionId, activity.toolUseId, {
+      agentStatus: REAPED_BACKGROUND_TASK_STATUS,
+    });
+    persistBackgroundAgentActivity(sessionId, activity.toolUseId);
+  }
+}
+
+/**
+ * Write a background subagent's current state onto its checkpointed row.
+ *
+ * A no-op while the activity is still in the live lane: the turn's own
+ * checkpoint write (`saveTurnToolActivities`) will carry everything. Only
+ * once the activity has migrated into `completedTurns` — i.e. the subagent
+ * outlived its launching turn — is there a saved row that would otherwise
+ * replay a stale "running" status with no result after reload.
+ */
+function persistBackgroundAgentActivity(
+  sessionId: string,
+  toolUseId: string,
+): void {
+  const state = useAppStore.getState();
+  const isLive = (state.toolActivities[sessionId] ?? []).some(
+    (a) => a.toolUseId === toolUseId,
+  );
+  if (isLive) return;
+  const activity = findToolActivity(state, sessionId, toolUseId);
+  if (activity?.toolName !== "Agent") return;
+  void updateTurnAgentActivity(sessionId, toolUseId, {
+    agentStatus: activity.agentStatus ?? null,
+    agentResultText: activity.agentResultText ?? null,
+    agentToolCallsJson: activity.agentToolCalls?.length
+      ? JSON.stringify(activity.agentToolCalls)
+      : null,
+    agentThinkingBlocksJson: activity.agentThinkingBlocks?.length
+      ? JSON.stringify(activity.agentThinkingBlocks)
+      : null,
+    agentToolUseCount: activity.agentToolUseCount ?? null,
+    agentTotalTokens: activity.agentTotalTokens ?? null,
+    agentDurationMs: activity.agentDurationMs ?? null,
+    agentModel: activity.agentModel ?? null,
+    agentModelSource: activity.agentModelSource ?? null,
+    agentContextWindow: activity.agentContextWindow ?? null,
+  }).catch((err) => {
+    debugChat("stream", "persist background agent failed", {
+      toolUseId,
+      error: String(err),
+    });
+  });
+}
+
+/** `content_block_delta` stream events — the only ones the delta buffer
+ *  absorbs. Everything else flushes it first. */
+function isContentDeltaEvent(agentEvent: AgentStreamPayload["event"]): boolean {
+  if (!("Stream" in agentEvent)) return false;
+  const streamEvent = agentEvent.Stream;
+  return (
+    "type" in streamEvent &&
+    streamEvent.type === "stream_event" &&
+    "type" in streamEvent.event &&
+    streamEvent.event.type === "content_block_delta"
+  );
+}
+
+/** Payload of the `agent-permission-prompt` event. */
+export interface AgentPermissionPromptPayload {
+  child_owned?: boolean;
+  workspace_id?: string;
+  chat_session_id: string;
+  tool_use_id: string;
+  tool_name: string;
+  input: unknown;
+}
+
+/**
+ * Show the approval card for a CLI `can_use_tool` request. Driven by the
+ * live `agent-permission-prompt` event, and by session snapshots that
+ * recover prompts raised while this window wasn't listening (a remote
+ * server before connecting, or events lost to a disconnect or lag).
+ * `cachedPlanFilePath` is the plan path last seen in the stream, if any.
+ */
+export function applyAgentPermissionPrompt(
+  payload: AgentPermissionPromptPayload,
+  cachedPlanFilePath: string | null = null,
+): void {
+  // Child requests remain independently answerable across parent turns.
+  if (payload.child_owned) return;
+  const {
+    setAgentApproval,
+    setAgentQuestion,
+    setPlanApproval,
+    updateChatSession,
+  } = useAppStore.getState();
+  const {
+    chat_session_id: sessionId,
+    tool_use_id: toolUseId,
+    tool_name: toolName,
+    input,
+  } = payload;
+  if (toolName === ASK_USER_QUESTION_TOOL) {
+    // The CLI guarantees `input` is the validated tool-input object —
+    // narrow before handing it to the parser.
+    if (input && typeof input === "object") {
+      try {
+        const questions = parseAskUserQuestion(input as Record<string, unknown>);
+        if (questions.length > 0) {
+          setAgentQuestion({ sessionId, toolUseId, questions });
+          // Keep the ChatSession row in sync so the tab icon + sidebar
+          // aggregate reflect the pending attention without a reload.
+          updateChatSession(sessionId, {
+            needs_attention: true,
+            attention_kind: "Ask",
+          });
+        }
+      } catch {
+        // Malformed input — ignore (CLI will eventually time out and we
+        // auto-deny on session cleanup).
+      }
+    }
+  } else if (toolName === "ExitPlanMode") {
+    const inputObj =
+      input && typeof input === "object"
+        ? (input as Record<string, unknown>)
+        : null;
+    const codexPlanContent =
+      typeof inputObj?.codexPlanContent === "string"
+        ? inputObj.codexPlanContent
+        : null;
+    const isCodexSyntheticPlan =
+      inputObj?.codexSyntheticPlan === true && codexPlanContent !== null;
+    // Claude's ExitPlanMode tool means the agent is leaving plan mode now.
+    // Codex's synthetic plan approval is client-side: keep plan mode on
+    // until the user chooses "Approve plan".
+    if (!isCodexSyntheticPlan) {
+      debugChat("plan-mode", "ExitPlanMode → setPlanMode(false)", { sessionId, origin: "agent-permission-prompt" });
+      void setPlanModeAndPersist(sessionId, false);
+    }
+    let allowedPrompts: Array<{ tool: string; prompt: string }> = [];
+    if (inputObj && "allowedPrompts" in inputObj) {
+      const ap = inputObj.allowedPrompts;
+      if (Array.isArray(ap)) {
+        allowedPrompts = ap as Array<{ tool: string; prompt: string }>;
+      }
+    }
+    // Reuse the same plan-file-path discovery the old content_block_stop
+    // path used: assistant text, then streaming text, then tool inputs/
+    // results, then the cached EnterPlanMode result path.
+    const planPathRe = /(\/[^\s)"`]+\/\.claude\/plans\/[^\s)"`]+\.md)/;
+    const messages = useAppStore.getState().chatMessages[sessionId] || [];
+    let planFilePath: string | null = null;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i].content.match(planPathRe);
+      if (m) { planFilePath = m[1]; break; }
+    }
+    if (!planFilePath) {
+      const streaming = useAppStore.getState().streamingContent[sessionId] || "";
+      const m = streaming.match(planPathRe);
+      if (m) planFilePath = m[1];
+    }
+    if (!planFilePath) {
+      const allActivities = useAppStore.getState().toolActivities[sessionId] || [];
+      for (const act of allActivities) {
+        const m = (act.inputJson + act.resultText).match(planPathRe);
+        if (m) { planFilePath = m[1]; break; }
+      }
+    }
+    if (!planFilePath) planFilePath = cachedPlanFilePath;
+    setPlanApproval({
+      sessionId,
+      toolUseId,
+      planFilePath,
+      allowedPrompts,
+      source: isCodexSyntheticPlan ? "codex" : "claude",
+      planContent: codexPlanContent,
+    });
+    updateChatSession(sessionId, {
+      needs_attention: true,
+      attention_kind: "Plan",
+    });
+  } else if (isCodexApprovalTool(toolName)) {
+    if (input && typeof input === "object") {
+      const approval = parseCodexApproval(
+        sessionId,
+        toolUseId,
+        toolName,
+        input as Record<string, unknown>,
+      );
+      if (approval) {
+        setAgentApproval(approval);
+        updateChatSession(sessionId, {
+          needs_attention: true,
+          attention_kind: "Ask",
+        });
+      }
+    }
+  }
+}
+
 function isCodexApprovalTool(toolName: string): boolean {
   return (
     toolName === CODEX_COMMAND_APPROVAL_TOOL ||
@@ -247,11 +488,15 @@ export function parseCodexApproval(
   // absent, the approval card falls back to the historical `Codex`
   // wording, preserving the existing Codex experience verbatim.
   const agentLabel = stringField(input, "codexAgentLabel") ?? undefined;
+  const securityWarning = stringField(input, "securityWarning") ?? undefined;
+  const options = parseAcpApprovalOptions(input.acpOptions);
   const baseApproval = {
     sessionId,
     toolUseId,
     supportsDenyReason: false,
     agentLabel,
+    ...(options.length > 0 ? { options } : {}),
+    ...(securityWarning ? { securityWarning } : {}),
   };
 
   if (toolName === CODEX_COMMAND_APPROVAL_TOOL && kind === "commandExecution") {
@@ -333,25 +578,40 @@ interface AgentHookEventPayload {
 }
 
 export function useAgentStream() {
-  const appendStreamingContent = useAppStore((s) => s.appendStreamingContent);
   const setStreamingContent = useAppStore((s) => s.setStreamingContent);
   const setPendingTypewriter = useAppStore((s) => s.setPendingTypewriter);
-  const appendStreamingThinking = useAppStore((s) => s.appendStreamingThinking);
   const clearStreamingThinking = useAppStore((s) => s.clearStreamingThinking);
   const addChatMessage = useAppStore((s) => s.addChatMessage);
   const addToolActivity = useAppStore((s) => s.addToolActivity);
   const updateToolActivity = useAppStore((s) => s.updateToolActivity);
   const upsertAgentToolCall = useAppStore((s) => s.upsertAgentToolCall);
-  const appendToolActivityInput = useAppStore(
-    (s) => s.appendToolActivityInput
-  );
   const updateWorkspace = useAppStore((s) => s.updateWorkspace);
   const updateChatSession = useAppStore((s) => s.updateChatSession);
   const setAgentQuestion = useAppStore((s) => s.setAgentQuestion);
   const setPlanApproval = useAppStore((s) => s.setPlanApproval);
-  const setAgentApproval = useAppStore((s) => s.setAgentApproval);
   const finalizeTurn = useAppStore((s) => s.finalizeTurn);
   const addCompactionEvent = useAppStore((s) => s.addCompactionEvent);
+
+  // Frame-coalesced text / thinking / tool-input deltas. Flushed before every
+  // non-delta event (see `StreamDeltaBuffer` for the ordering contract).
+  const deltaBufferRef = useRef<StreamDeltaBuffer | null>(null);
+  deltaBufferRef.current ??= new StreamDeltaBuffer({
+    appendText: (sessionId, text) =>
+      useAppStore.getState().appendStreamingContent(sessionId, text),
+    appendThinking: (sessionId, text) =>
+      useAppStore.getState().appendStreamingThinking(sessionId, text),
+    appendToolInput: (sessionId, toolUseId, json) =>
+      useAppStore.getState().appendToolActivityInput(sessionId, toolUseId, json),
+  });
+  const deltaBuffer = deltaBufferRef.current;
+
+  // Subagent model attribution (requested model, observed model, context
+  // window); see `subagentModelTracking.ts`.
+  const subagentModelsRef = useRef<SubagentModelTracker | null>(null);
+  subagentModelsRef.current ??= createStoreSubagentModelTracker(
+    persistBackgroundAgentActivity,
+  );
+  const subagentModels = subagentModelsRef.current;
 
   // Per-session map: sessionId → (content-block index → tool entry). Two
   // concurrent sessions routinely reuse the same Anthropic content-block
@@ -391,10 +651,27 @@ export function useAgentStream() {
     // briefly coexist with the new one. This flag prevents the stale
     // listener from processing events.
     let active = true;
+    const advisorOps = (sessionId: string): AdvisorActivityOps => ({
+      hasActivity: (id) =>
+        (useAppStore.getState().toolActivities[sessionId] ?? []).some(
+          (a) => a.toolUseId === id,
+        ),
+      add: (activity) => addToolActivity(sessionId, activity),
+      update: (id, updates) => updateToolActivity(sessionId, id, updates),
+    });
+    const currentAssistantOrdinal = (sessionId: string) =>
+      (turnMessageCountRef.current[sessionId] || 0) +
+      ((useAppStore.getState().streamingContent[sessionId] || "").trim().length > 0
+        ? 1
+        : 0);
     const unlisten = listen<AgentStreamPayload>("agent-stream", (event) => {
       if (!active) return;
       const { workspace_id: wsId, chat_session_id: sessionId, event: agentEvent } =
         event.payload;
+
+      // Anything other than a content delta may read (or snapshot) the
+      // fields the buffer accumulates, so land them first.
+      if (!isContentDeltaEvent(agentEvent)) deltaBuffer.flush();
 
       if ("ProcessExited" in agentEvent) {
         debugChat("stream", "ProcessExited", {
@@ -417,6 +694,9 @@ export function useAgentStream() {
         // After `finalizeTurn`, so the activity sits in exactly one lane
         // (`completedTurns`) and the update has one place to land.
         reapInFlightWorkflows(sessionId, updateToolActivity);
+        reapInFlightAgents(sessionId, updateToolActivity);
+        useAppStore.getState().clearLiveAgentTasks(sessionId);
+        subagentModels.reset(sessionId);
         turnMessageCountRef.current[sessionId] = 0;
         turnFinalizedRef.current[sessionId] = false;
         turnCheckpointIdRef.current[sessionId] = undefined;
@@ -444,6 +724,9 @@ export function useAgentStream() {
 
       if (!("Stream" in agentEvent)) return;
       const streamEvent = agentEvent.Stream;
+      subagentModels.observe(sessionId, streamEvent);
+      // A sub-agent's messages live in its Agent widget, not the main chat.
+      if (isSubagentTranscriptEvent(streamEvent)) return;
       ensurePromptStartTime(wsId);
 
       // Handle different stream event types based on the Rust enum serialization
@@ -473,7 +756,9 @@ export function useAgentStream() {
                 streamEvent.subtype === "task_notification") &&
               streamEvent.tool_use_id
             ) {
-              const updates: Parameters<typeof updateToolActivity>[2] = {};
+              const updates: Parameters<typeof updateToolActivity>[2] = {
+                agentLastEventAt: new Date().toISOString(),
+              };
               if (streamEvent.task_id) updates.agentTaskId = streamEvent.task_id;
               if (streamEvent.description || streamEvent.summary) {
                 updates.agentDescription =
@@ -484,6 +769,12 @@ export function useAgentStream() {
               }
               if (typeof streamEvent.usage?.tool_uses === "number") {
                 updates.agentToolUseCount = streamEvent.usage.tool_uses;
+              }
+              if (typeof streamEvent.usage?.total_tokens === "number") {
+                updates.agentTotalTokens = streamEvent.usage.total_tokens;
+              }
+              if (typeof streamEvent.usage?.duration_ms === "number") {
+                updates.agentDurationMs = streamEvent.usage.duration_ms;
               }
               // Full replacement snapshot of a Workflow run's phase/agent
               // tree. The CLI only attaches it on real state transitions;
@@ -496,10 +787,21 @@ export function useAgentStream() {
               }
               if (streamEvent.status) {
                 updates.agentStatus = streamEvent.status;
-              } else if (streamEvent.subtype === "task_progress") {
+              } else if (
+                streamEvent.subtype === "task_progress" ||
+                streamEvent.subtype === "task_started"
+              ) {
+                // A quick agent may never send progress: starting is running.
                 updates.agentStatus = "running";
               }
               updateToolActivity(sessionId, streamEvent.tool_use_id, updates);
+              noteAgentTaskEvent(
+                useAppStore.getState(),
+                sessionId,
+                streamEvent.tool_use_id,
+                streamEvent.subtype,
+                updates.agentStatus,
+              );
               // A backgrounded Workflow usually finishes after the turn
               // that launched it has already been checkpointed, so its
               // final tree has nowhere to land — `save_turn_tool_activities`
@@ -532,6 +834,12 @@ export function useAgentStream() {
                   sessionId,
                   streamEvent.tool_use_id,
                 );
+                if (activity?.toolName === "Agent") {
+                  persistBackgroundAgentActivity(
+                    sessionId,
+                    streamEvent.tool_use_id,
+                  );
+                }
                 // Persist for workflows even when no tree was ever reported
                 // (a run that failed before its first `task_progress`): the
                 // terminal status alone still has to land, or the pill keeps
@@ -621,21 +929,13 @@ export function useAgentStream() {
                 postTokens: m.post_tokens,
                 durationMs: m.duration_ms,
               });
-              const liveSentinel: ChatMessage = {
-                id: crypto.randomUUID(),
-                workspace_id: wsId,
-                chat_session_id: sessionId,
+              const liveSentinel = makeChatMessage({
+                workspaceId: wsId,
+                sessionId,
                 role: "System",
                 content: sentinel,
-                cost_usd: null,
-                duration_ms: null,
-                created_at: new Date().toISOString(),
-                thinking: null,
-                input_tokens: null,
-                output_tokens: null,
-                cache_read_tokens: m.post_tokens,
-                cache_creation_tokens: null,
-              };
+                cacheReadTokens: m.post_tokens,
+              });
               store.addChatMessage(sessionId, liveSentinel);
 
               // Drop the ContextMeter to the post-compaction baseline
@@ -651,6 +951,21 @@ export function useAgentStream() {
               });
 
               updateWorkspace(wsId, { agent_status: "Running" });
+              break;
+            }
+            if (streamEvent.subtype === "acp_commands_updated") {
+              window.dispatchEvent(
+                new CustomEvent("claudette:acp-commands-updated", {
+                  detail: { sessionId },
+                }),
+              );
+              break;
+            }
+            if (
+              streamEvent.subtype === "acp_mode_changed" &&
+              typeof streamEvent.state === "string"
+            ) {
+              void setPlanModeAndPersist(sessionId, streamEvent.state === "plan");
               break;
             }
             // Other system subtypes (init, hook_*, etc.) — no action.
@@ -689,7 +1004,7 @@ export function useAgentStream() {
                 case "content_block_delta": {
                   const delta = inner.delta;
                   if ("type" in delta && delta.type === "text_delta") {
-                    appendStreamingContent(sessionId, delta.text);
+                    deltaBuffer.appendText(sessionId, delta.text);
                   }
                   if (
                     "type" in delta &&
@@ -702,10 +1017,10 @@ export function useAgentStream() {
                       inner.index,
                     );
                     if (entry) {
-                      appendToolActivityInput(
+                      deltaBuffer.appendToolInput(
                         sessionId,
                         entry.toolUseId,
-                        delta.partial_json
+                        delta.partial_json,
                       );
                     }
                   }
@@ -720,10 +1035,10 @@ export function useAgentStream() {
                       inner.index,
                     );
                     if (entry) {
-                      appendToolActivityInput(
+                      deltaBuffer.appendToolInput(
                         sessionId,
                         entry.toolUseId,
-                        delta.partial_json
+                        delta.partial_json,
                       );
                     }
                   }
@@ -733,7 +1048,7 @@ export function useAgentStream() {
                     "thinking" in delta &&
                     delta.thinking
                   ) {
-                    appendStreamingThinking(sessionId, delta.thinking);
+                    deltaBuffer.appendThinking(sessionId, delta.thinking);
                   }
                   break;
                 }
@@ -792,6 +1107,13 @@ export function useAgentStream() {
                       void setPlanModeAndPersist(sessionId, false);
                     }
                   }
+                  if (inner.content_block) {
+                    applyAdvisorBlocks(
+                      [inner.content_block],
+                      advisorOps(sessionId),
+                      currentAssistantOrdinal(sessionId),
+                    );
+                  }
                   break;
                 }
                 case "content_block_stop": {
@@ -843,6 +1165,11 @@ export function useAgentStream() {
             // The CLI may fire multiple assistant events per turn: one with
             // thinking blocks only (no text), then one with text. We only
             // add a message and clear thinking when we have actual text.
+            applyAdvisorBlocks(
+              streamEvent.message.content,
+              advisorOps(sessionId),
+              currentAssistantOrdinal(sessionId),
+            );
             const { text, thinking } = extractAssistantMessageParts(
               streamEvent.message.content,
             );
@@ -860,24 +1187,20 @@ export function useAgentStream() {
               // messageId tells MessagesWithTurns to hide the just-added
               // completed message until drain finishes.
               setPendingTypewriter(sessionId, messageId, text);
-              addChatMessage(sessionId, {
-                id: messageId,
-                workspace_id: wsId,
-                chat_session_id: sessionId,
-                role: "Assistant",
-                content: text,
-                cost_usd: null,
-                duration_ms: null,
-                created_at: new Date().toISOString(),
-                thinking:
-                  useAppStore.getState().streamingThinking[sessionId] ||
-                  thinking ||
-                  null,
-                input_tokens: null,
-                output_tokens: null,
-                cache_read_tokens: null,
-                cache_creation_tokens: null,
-              });
+              addChatMessage(
+                sessionId,
+                makeChatMessage({
+                  id: messageId,
+                  workspaceId: wsId,
+                  sessionId,
+                  role: "Assistant",
+                  content: text,
+                  thinking:
+                    useAppStore.getState().streamingThinking[sessionId] ||
+                    thinking ||
+                    null,
+                }),
+              );
               // streamingThinking is NOT cleared here — StreamingThinkingBlock
               // needs to keep rendering through the typewriter drain so the
               // block doesn't vanish between streamingContent clearing and the
@@ -916,9 +1239,20 @@ export function useAgentStream() {
             turnFinalizedRef.current[sessionId] = true;
             turnSawUsageRef.current[sessionId] = false;
             updateChatSession(sessionId, { agent_status: "Idle" });
+            pruneForegroundAgentTasks(useAppStore.getState(), sessionId);
             syncWorkspaceTurnStatus(wsId);
             clearPromptStartTimeIfWorkspaceIdle(wsId);
-            useAppStore.getState().markWorkspaceAsUnread(wsId);
+            const currentState = useAppStore.getState();
+            if (
+              !shouldSuppressFactoryUnread(
+                wsId,
+                currentState.factories,
+                currentState.tasksByFactory,
+                currentState.factorySubagentNotifications,
+              )
+            ) {
+              currentState.markWorkspaceAsUnread(wsId);
+            }
             break;
           }
           case "user": {
@@ -957,18 +1291,18 @@ export function useAgentStream() {
 
     return () => {
       active = false;
+      deltaBuffer.flush();
       unlisten.then((fn) => fn());
     };
   }, [
-    appendStreamingContent,
+    deltaBuffer,
+    subagentModels,
     setStreamingContent,
-    appendStreamingThinking,
     clearStreamingThinking,
     addChatMessage,
     setPendingTypewriter,
     addToolActivity,
     updateToolActivity,
-    appendToolActivityInput,
     updateWorkspace,
     setAgentQuestion,
     setPlanApproval,
@@ -982,6 +1316,7 @@ export function useAgentStream() {
     let active = true;
     const unlisten = listen<AgentHookEventPayload>("agent-hook-event", (event) => {
       if (!active) return;
+      deltaBuffer.flush();
       const { chat_session_id: sessionId, input } = event.payload;
       const agentId = input.agent_id;
       const hookName = input.hook_event_name;
@@ -999,9 +1334,12 @@ export function useAgentStream() {
       }
 
       if (hookName === "SubagentStop") {
-        const activity = (
-          useAppStore.getState().toolActivities[sessionId] || []
-        ).find(
+        // Search completed turns too: a `run_in_background` subagent stops
+        // long after the turn that launched it was finalized, and a
+        // live-only lookup dropped its result and left it "running".
+        const activity = findToolActivityWhere(
+          useAppStore.getState(),
+          sessionId,
           (item) =>
             item.agentTaskId === agentId ||
             item.toolUseId === input.tool_use_id ||
@@ -1022,6 +1360,10 @@ export function useAgentStream() {
           updates.agentThinkingBlocks = thinkingBlocks;
         }
         updateToolActivity(sessionId, activity.toolUseId, updates);
+        useAppStore
+          .getState()
+          .setAgentTaskLive(sessionId, activity.toolUseId, false);
+        persistBackgroundAgentActivity(sessionId, activity.toolUseId);
         return;
       }
 
@@ -1069,7 +1411,7 @@ export function useAgentStream() {
       active = false;
       unlisten.then((fn) => fn());
     };
-  }, [upsertAgentToolCall, updateToolActivity]);
+  }, [deltaBuffer, upsertAgentToolCall, updateToolActivity]);
 
   // Listen for `agent-permission-prompt` — emitted by the Rust bridge the
   // moment a CLI `control_request: can_use_tool` is captured for
@@ -1087,117 +1429,17 @@ export function useAgentStream() {
       input: unknown;
     }>("agent-permission-prompt", (event) => {
       if (!active) return;
-      const {
-        chat_session_id: sessionId,
-        tool_use_id: toolUseId,
-        tool_name: toolName,
-        input,
-      } = event.payload;
-      if (toolName === ASK_USER_QUESTION_TOOL) {
-        // The CLI guarantees `input` is the validated tool-input object —
-        // narrow before handing it to the parser.
-        if (input && typeof input === "object") {
-          try {
-            const questions = parseAskUserQuestion(input as Record<string, unknown>);
-            if (questions.length > 0) {
-              setAgentQuestion({ sessionId, toolUseId, questions });
-              // Keep the ChatSession row in sync so the tab icon + sidebar
-              // aggregate reflect the pending attention without a reload.
-              updateChatSession(sessionId, {
-                needs_attention: true,
-                attention_kind: "Ask",
-              });
-            }
-          } catch {
-            // Malformed input — ignore (CLI will eventually time out and we
-            // auto-deny on session cleanup).
-          }
-        }
-      } else if (toolName === "ExitPlanMode") {
-        const inputObj =
-          input && typeof input === "object"
-            ? (input as Record<string, unknown>)
-            : null;
-        const codexPlanContent =
-          typeof inputObj?.codexPlanContent === "string"
-            ? inputObj.codexPlanContent
-            : null;
-        const isCodexSyntheticPlan =
-          inputObj?.codexSyntheticPlan === true && codexPlanContent !== null;
-        // Claude's ExitPlanMode tool means the agent is leaving plan mode now.
-        // Codex's synthetic plan approval is client-side: keep plan mode on
-        // until the user chooses "Approve plan".
-        if (!isCodexSyntheticPlan) {
-          debugChat("plan-mode", "ExitPlanMode → setPlanMode(false)", { sessionId, origin: "agent-permission-prompt" });
-          void setPlanModeAndPersist(sessionId, false);
-        }
-        let allowedPrompts: Array<{ tool: string; prompt: string }> = [];
-        if (inputObj && "allowedPrompts" in inputObj) {
-          const ap = inputObj.allowedPrompts;
-          if (Array.isArray(ap)) {
-            allowedPrompts = ap as Array<{ tool: string; prompt: string }>;
-          }
-        }
-        // Reuse the same plan-file-path discovery the old content_block_stop
-        // path used: assistant text, then streaming text, then tool inputs/
-        // results, then the cached EnterPlanMode result path.
-        const planPathRe = /(\/[^\s)"`]+\/\.claude\/plans\/[^\s)"`]+\.md)/;
-        const messages = useAppStore.getState().chatMessages[sessionId] || [];
-        let planFilePath: string | null = null;
-        for (let i = messages.length - 1; i >= 0; i--) {
-          const m = messages[i].content.match(planPathRe);
-          if (m) { planFilePath = m[1]; break; }
-        }
-        if (!planFilePath) {
-          const streaming = useAppStore.getState().streamingContent[sessionId] || "";
-          const m = streaming.match(planPathRe);
-          if (m) planFilePath = m[1];
-        }
-        if (!planFilePath) {
-          const allActivities = useAppStore.getState().toolActivities[sessionId] || [];
-          for (const act of allActivities) {
-            const m = (act.inputJson + act.resultText).match(planPathRe);
-            if (m) { planFilePath = m[1]; break; }
-          }
-        }
-        if (!planFilePath && planFilePathRef.current[sessionId]) {
-          planFilePath = planFilePathRef.current[sessionId];
-        }
-        setPlanApproval({
-          sessionId,
-          toolUseId,
-          planFilePath,
-          allowedPrompts,
-          source: isCodexSyntheticPlan ? "codex" : "claude",
-          planContent: codexPlanContent,
-        });
-        updateChatSession(sessionId, {
-          needs_attention: true,
-          attention_kind: "Plan",
-        });
-      } else if (isCodexApprovalTool(toolName)) {
-        if (input && typeof input === "object") {
-          const approval = parseCodexApproval(
-            sessionId,
-            toolUseId,
-            toolName,
-            input as Record<string, unknown>,
-          );
-          if (approval) {
-            setAgentApproval(approval);
-            updateChatSession(sessionId, {
-              needs_attention: true,
-              attention_kind: "Ask",
-            });
-          }
-        }
-      }
+      deltaBuffer.flush();
+      applyAgentPermissionPrompt(
+        event.payload,
+        planFilePathRef.current[event.payload.chat_session_id] ?? null,
+      );
     });
     return () => {
       active = false;
       unlisten.then((fn) => fn());
     };
-  }, [setAgentApproval, setAgentQuestion, setPlanApproval, updateChatSession]);
+  }, [deltaBuffer]);
 
   // Listen for checkpoint-created events from the backend.
   const addCheckpoint = useAppStore((s) => s.addCheckpoint);
@@ -1210,6 +1452,9 @@ export function useAgentStream() {
       checkpoint: ConversationCheckpoint;
     }>("checkpoint-created", (event) => {
       if (!active) return;
+      // The turn's tool activities are snapshotted below; their input JSON
+      // must be complete.
+      deltaBuffer.flush();
       const { chat_session_id: sessionId, checkpoint } = event.payload;
       addCheckpoint(sessionId, checkpoint);
       turnCheckpointIdRef.current[sessionId] = checkpoint.id;
@@ -1254,6 +1499,11 @@ export function useAgentStream() {
               ),
               agent_result_text: a.agentResultText ?? null,
               workflow_progress_json: JSON.stringify(a.workflowProgress ?? []),
+              agent_total_tokens: a.agentTotalTokens ?? null,
+              agent_duration_ms: a.agentDurationMs ?? null,
+              agent_model: a.agentModel ?? null,
+              agent_model_source: a.agentModelSource ?? null,
+              agent_context_window: a.agentContextWindow ?? null,
             }));
             return saveTurnToolActivities(checkpoint.id, messageCount, activities);
           })()
@@ -1308,7 +1558,7 @@ export function useAgentStream() {
       active = false;
       unlisten.then((fn) => fn());
     };
-  }, [addCheckpoint, setChatMessages]);
+  }, [addCheckpoint, deltaBuffer, setChatMessages]);
 
   // Listen for workspace-renamed events (auto-rename after first prompt).
   useEffect(() => {
@@ -1372,12 +1622,18 @@ export function useAgentStream() {
   }, [addChatMessage]);
 
   // Backend-authored chat messages that are not tied to the normal GUI send
-  // path. Claude Remote Control uses this for remote-origin user prompts.
+  // path. Claude Remote Control uses this for remote-origin user prompts, and
+  // the scheduler uses it to render a fired prompt live. Dedup by id: these
+  // rows are also persisted (by the same id), so a reload re-reads them — and
+  // if a path ever emits the same message twice, we must not double-render.
   useEffect(() => {
     let active = true;
     const unlisten = listen<ChatMessage>("chat-message", (event) => {
       if (!active) return;
-      addChatMessage(event.payload.chat_session_id, event.payload);
+      const { chat_session_id: sessionId, id } = event.payload;
+      const existing = useAppStore.getState().chatMessages[sessionId];
+      if (existing?.some((m) => m.id === id)) return;
+      addChatMessage(sessionId, event.payload);
     });
     return () => {
       active = false;
@@ -1477,10 +1733,7 @@ export function useAgentStream() {
       if (session?.agent_status !== "Running") {
         const hasRunningBackground = (
           nextState.agentBackgroundTasksBySessionId[sessionId] ?? []
-        ).some((taskTab) => {
-          const status = (taskTab.task_status ?? "").toLowerCase();
-          return status === "starting" || status === "running";
-        });
+        ).some(isRunningBackgroundTask);
         nextState.updateChatSession(sessionId, {
           agent_status: hasRunningBackground ? "IdleWithBackground" : "Idle",
         });

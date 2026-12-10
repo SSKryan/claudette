@@ -53,6 +53,7 @@
   "missing_worktree_recreate_failed": "ワークツリーの再作成に失敗しました: {{error}}",
   "missing_worktree_archive_failed": "ワークスペースのアーカイブに失敗しました: {{error}}",
   "agent_question_next": "次へ",
+  "agent_question_skip": "スキップ",
   "change_model": "モデルを変更",
   "change_model_extra_usage": "モデルを変更（追加利用: 1M コンテキストは API 料金で課金されます）",
   "fast_mode_enable": "Fast モードを有効化（出力が高速化、モデルは同じ）",
@@ -92,6 +93,10 @@
   "mcp_retry": "再試行",
   "manage_connectors": "コネクタを管理",
   "thinking_chip": "思考",
+  "advisor_consulting": "アドバイザーに相談中…",
+  "advisor_consulted": "アドバイザーに相談しました",
+  "advisor_failed": "アドバイザーを利用できません",
+  "advisor_stopped": "アドバイザーへの相談を中止しました",
   "codex_reasoning_chip": "推論",
   "codex_reasoning_effort": "知能",
   "plan_chip": "プラン",
@@ -102,6 +107,8 @@
   "model_picker_no_results": "一致するモデルがありません",
   "model_picker_clear_search": "検索をクリア",
   "you_label": "あなた",
+  "scheduled_badge": "スケジュール",
+  "scheduled_badge_title": "このプロンプトはスケジュールタスクによって送信されました（サイドバーの時計アイコン）。",
   "agent_question_title": "エージェントからの質問",
   "agent_question_submit_answer": "回答を送信",
   "agent_question_or_type": "または下に返答を入力",
@@ -147,6 +154,7 @@
   "session_new": "新規セッション",
   "session_close": "セッションを閉じる",
   "session_close_diff": "差分を閉じる",
+  "session_close_terminal": "ターミナルを閉じる",
   "session_running_confirm_close": "このセッションは実行中です。「{{name}}」を停止して閉じますか？",
   "session_running_confirm_close_multi": "{{count}} 件のセッションが実行中です。停止して閉じますか？",
   "session_active_confirm_close": "アクティブなセッション「{{name}}」を閉じますか？",
@@ -178,6 +186,9 @@
 
   "code_block_copy": "コードをコピー",
   "code_block_copied": "コピーしました",
+  "code_block_expand": "展開",
+  "code_block_collapse": "折りたたむ",
+  "code_block_lines_other": "{{count}} 行",
   "attachment_close_lightbox": "画像プレビューを閉じる",
 
   "cli_invocation_expand": "claude コマンド全体を表示",
@@ -214,5 +225,61 @@
   "auth_resolved_label": "解決済み",
   "auth_resolved_message": "このチャットの Claude Code サインインが復元されました。",
 
-  "terminal_failed_to_start": "シェルの起動に失敗しました"
+  "terminal_failed_to_start": "シェルの起動に失敗しました",
+
+  "agent_tokens": "{{tokens}} トークン",
+  "agent_show_all_calls": "{{count}} 件のツール呼び出しをすべて表示",
+  "agent_show_fewer_calls": "表示を減らす",
+  "agent_result_show_more": "結果をすべて表示",
+  "agent_result_show_less": "表示を減らす",
+  "agents_running": "{{count}} 件実行中",
+  "agents_done": "{{count}} 件完了",
+  "agents_failed": "{{count}} 件失敗",
+  "agents_stopped": "{{count}} 件停止",
+  "agents_queued": "{{count}} 件待機中",
+  "task_progress_count": "{{completed}}/{{total}} タスク",
+  "tab_rename_failed": "名前の変更に失敗しました: {{error}}",
+
+  "header_totals_chats_other": "{{count}} 件のチャット",
+  "header_totals_tokens": "{{tokens}} トークン",
+
+  "new_chat_menu_aria": "新しいチャット",
+  "new_chat_filter_placeholder": "エージェント、プロンプト、起動先を絞り込む…",
+  "new_chat_filter_aria": "新しいチャットメニューを絞り込む",
+  "new_chat_open_group": "開く",
+  "new_chat_open_terminal": "ターミナル",
+  "new_chat_open_file": "ファイル",
+  "new_chat_open_editor": "{{app}}",
+  "new_chat_with": "新しいチャットを開始",
+  "new_chat_default_agent": "既定のエージェント",
+  "new_chat_default_suffix": "既定",
+  "new_chat_from_pinned": "ピン留めしたプロンプトから開始",
+  "new_chat_agent_settings": "エージェント設定…",
+  "new_chat_no_matches": "一致する項目はありません",
+
+  "tool_meta_lines_other": "{{count}} 行",
+
+  "pinned_prompts_group_aria": "ピン留めしたプロンプト",
+  "pinned_prompts_more_aria_other": "ほかに {{count}} 件のピン留めプロンプト",
+
+  "composer_stop": "停止",
+  "composer_queue": "キューに追加",
+  "composer_queue_tooltip": "エージェントの完了後に送るようキューに追加",
+  "composer_context_chip": "コンテキスト {{percent}}%",
+
+  "rail_tab_agents": "エージェント",
+  "rail_processes_title": "プロセス",
+  "rail_process_open": "ターミナルで開く",
+
+  "rail_changes_vs": "{{base}} との差分",
+  "rail_changes_commit": "コミット…",
+  "rail_changes_commit_title": "このチャットのエージェントに変更のコミットを依頼",
+  "rail_changes_commit_prompt": "現在の変更を分かりやすいコミットメッセージでコミットしてください。",
+  "rail_changes_review": "差分を確認",
+  "rail_changes_uncommitted": "未コミット",
+  "rail_changes_committed": "このブランチでコミット済み",
+
+  "files_filter_placeholder": "ファイルを絞り込む…",
+  "files_filter_aria": "名前またはパスでファイルを絞り込む",
+  "files_filter_no_matches": "一致するファイルはありません"
 }

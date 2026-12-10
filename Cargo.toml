@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "claudette"
-version = "0.28.0"
+version = "0.30.0"
 edition = "2024"
 description = "Claude's missing better half — a companion tool for Claude Code"
 license = "MIT"
@@ -58,6 +58,10 @@ futures-util = "0.3"
 # on Windows. One async API for both, used by `agent_mcp::bridge` to talk to
 # the Claudette-hosted MCP grandchild that the Claude CLI spawns over stdio.
 interprocess = { version = "2", features = ["tokio"] }
+# Dated, source-cited per-model API prices (OpenAI, Anthropic, ...). Backs
+# `usage::pricing::lookup` so the Codex / OpenRouter cost estimate tracks the
+# providers' pricing pages instead of a hand-maintained table.
+llm-prices = "1.8.0"
 # Structured, span-aware logging. We use `tracing` macros across the
 # library and binary crates and configure the subscriber from
 # `claudette::logging::init` (called once from src-tauri/src/main.rs).
@@ -69,12 +73,34 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json", "registry"] }
 tracing-appender = "0.2"
 chrono = "0.4"
+# Line diffs between document versions (`documents::diff`). Zero
+# dependencies; `text` is off because only the slice API is used.
+similar = { version = "2", default-features = false }
 glob = "0.3"
 # HTTP client for the multi-provider usage source
 # (`src/usage/anthropic_oauth.rs` + `openrouter.rs`). `rustls` keeps the
 # build platform-agnostic; `json` enables `Response::json` for the
 # small response bodies these endpoints return.
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+# Relay device identity (`src/device_identity/`): an Ed25519 signing key
+# plus an X25519 key-agreement key. RustCrypto/dalek, current major line
+# (matches `snow`'s curve25519-dalek 5 for the later Noise handshake).
+# `zeroize` features wipe secrets on drop; `static_secrets` gives a
+# long-lived X25519 secret that can be reloaded from the keychain.
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
+x25519-dalek = { version = "3", default-features = false, features = ["precomputed-tables", "zeroize", "static_secrets"] }
+zeroize = "1"
+# Noise_KK_25519_ChaChaPoly_BLAKE2s for relayed sessions
+# (`src/relay/session/`, relay/PROTOCOL.md §10). Only the primitives that
+# pattern needs; curve25519-dalek is the one x25519-dalek already uses.
+snow = { version = "0.10", default-features = false, features = ["std", "use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom"] }
+# Platform-independent keychain API. Each OS's store crate is a
+# target-specific dependency below, so a build carries only its own.
+keyring-core = "1"
+# TLS roots for the relay control socket (`src/relay/channels.rs`): the
+# same platform verifier `reqwest` 0.13 uses for relay HTTPS, so both trust
+# the OS store. Already in the lockfile through reqwest.
+rustls-platform-verifier = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 # Read fresh PATH from HKCU + HKLM Environment registry keys so we pick up
@@ -84,13 +110,18 @@ winreg = "0.55"
 # `PlaySoundW` for Windows notification audio (see `audio.rs`); plus
 # `OpenProcess + GetExitCodeProcess` used by `ops::workspace`'s
 # script-timeout test to assert the subtree-kill helper actually
-# terminated the root PID. Tiny — we only enable the bound submodules,
-# no extra runtime.
+# terminated the root PID; plus the Toolhelp32 snapshot `process_tree`
+# reads a process's descendants with. Tiny — we only enable the bound
+# submodules, no extra runtime.
 windows-sys = { version = "0.61", features = [
     "Win32_Media_Audio",
     "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Threading",
 ] }
+# Windows Credential Manager store for the relay device identity. The
+# default `search` feature (regex) is not needed.
+windows-native-keyring-store = { version = "1", default-features = false }
 # Pure-Rust audio playback, Windows-only (macOS/Linux already shell out
 # to native players). Used for OpenPeon sound packs that ship MP3 / OGG
 # — `PlaySoundW` only handles PCM WAV. Default features pull in legacy
@@ -98,14 +129,37 @@ windows-sys = { version = "0.61", features = [
 # Symphonia instead for one decoder pipeline and a smaller binary.
 rodio = { version = "0.22", default-features = false, features = ["playback", "symphonia-wav", "symphonia-mp3", "symphonia-vorbis"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# macOS Keychain Services store for the relay device identity.
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Secret Service (GNOME Keyring, KWallet) store for the relay device
+# identity, over the pure-Rust zbus already linked by the desktop app's
+# notifications (same async-io runtime, no libdbus system dependency).
+# keyutils is not used: its keys do not survive a reboot.
+zbus-secret-service-keyring-store = { version = "1", features = ["rt-async-io-crypto-rust"] }
+
 [target.'cfg(unix)'.dependencies]
 # Used by `ops::workspace` to SIGKILL the process group of a setup script
 # whose 5-minute deadline elapses, so grandchild processes (`npm install`,
 # build helpers) don't survive the kill of the immediate `sh -c` parent.
+# Also `process_tree`'s libproc / sysctl reads on macOS.
 libc = "0.2"
 
+[features]
+# The in-process relay (`relay::session::loopback`) for tests in other
+# crates. Never enabled in a shipped build.
+relay-test-support = []
+
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
+
+# Launches its own binary as the `--agent-mcp` stdio server, so `main`
+# dispatches that flag before running the tests.
+[[test]]
+name = "agent_mcp_harness_reach"
+harness = false
 
 [build-dependencies]
 # Probes PATH for direnv/mise/nix so env-provider integration tests

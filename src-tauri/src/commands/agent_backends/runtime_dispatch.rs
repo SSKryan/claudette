@@ -18,6 +18,12 @@ use claudette::plugin::load_secure_secret;
 
 use crate::state::AppState;
 
+use super::antigravity_gate::{
+    antigravity_enabled, backends_for_request, is_antigravity_gate_backend,
+};
+use super::api_protocol::{
+    build_anthropic_messages_runtime, detect_api_protocol_if_unknown, uses_anthropic_messages,
+};
 use super::codex_auth::load_codex_auth_material;
 use super::codex_gate::{
     alternative_backends_enabled, ensure_backend_allowed_by_gate,
@@ -25,9 +31,30 @@ use super::codex_gate::{
 };
 use super::config::{
     SECRET_BUCKET, backend_models_contain, backend_models_signature, backend_request_alias,
-    load_backend_configs, runtime_hash, save_backend_configs, select_backend_for_request,
+    discovery_replaces_manual_models, load_backend_configs, runtime_hash, save_backend_configs,
+    select_backend_for_request,
 };
 use super::discovery::discover_models;
+
+pub(super) fn select_runtime_backend(
+    db: &Database,
+    backend_id: Option<&str>,
+    model: Option<&str>,
+) -> Result<AgentBackendConfig, String> {
+    // An explicit request for a gated backend gets the gate's error, not
+    // "Unknown backend", before the gated-off entries are filtered out.
+    if let Some(backend_id) = backend_id.map(str::trim).filter(|id| !id.is_empty()) {
+        ensure_backend_id_allowed_by_gate(db, backend_id)?;
+    }
+    let backends = backends_for_request(db, load_backend_configs(db)?)?;
+    let default_backend_id = db
+        .get_app_setting("default_agent_backend")
+        .map_err(|e| e.to_string())?;
+    let backend =
+        select_backend_for_request(&backends, backend_id, model, default_backend_id.as_deref())?;
+    ensure_backend_allowed_by_gate(db, &backend)?;
+    Ok(backend)
+}
 
 pub async fn resolve_backend_runtime(
     state: &AppState,
@@ -36,13 +63,7 @@ pub async fn resolve_backend_runtime(
 ) -> Result<AgentBackendRuntime, String> {
     let db = Database::open(&state.db_path).map_err(|e| e.to_string())?;
     let alternative_backends_enabled = alternative_backends_enabled(&db)?;
-    let backends = load_backend_configs(&db)?;
-    let default_backend_id = db
-        .get_app_setting("default_agent_backend")
-        .map_err(|e| e.to_string())?;
-    let mut backend =
-        select_backend_for_request(&backends, backend_id, model, default_backend_id.as_deref())?;
-    ensure_backend_allowed_by_gate(&db, &backend)?;
+    let mut backend = select_runtime_backend(&db, backend_id, model)?;
     if !alternative_backends_enabled && !is_always_on_alt_backend(backend.kind) {
         return Ok(AgentBackendRuntime::default());
     }
@@ -54,6 +75,7 @@ pub async fn resolve_backend_runtime(
             harness: AgentBackendRuntimeHarness::ClaudeCode,
             env: Vec::new(),
             hash: String::new(),
+            ..Default::default()
         });
     }
     if !backend.enabled {
@@ -72,6 +94,10 @@ pub async fn resolve_backend_runtime(
         AgentBackendRuntimeHarness::CodexAppServer => {
             Ok(build_codex_app_server_runtime(&backend, model))
         }
+        AgentBackendRuntimeHarness::AntigravityAcp => {
+            Ok(build_antigravity_acp_runtime(&backend, model))
+        }
+        AgentBackendRuntimeHarness::Acp => build_acp_runtime(&backend, model),
         AgentBackendRuntimeHarness::ClaudeCode => {
             build_claude_code_runtime(state, &mut backend, model).await
         }
@@ -87,7 +113,49 @@ pub(super) fn build_codex_app_server_runtime(
         harness: AgentBackendRuntimeHarness::CodexAppServer,
         env: Vec::new(),
         hash: runtime_hash(backend, None, model),
+        ..Default::default()
     }
+}
+
+pub(super) fn build_antigravity_acp_runtime(
+    backend: &AgentBackendConfig,
+    _model: Option<&str>,
+) -> AgentBackendRuntime {
+    // Model and effort changes are applied live via ACP `session/set_config_option`,
+    // so omit the model from the respawn hash to avoid tearing down `agy acp`.
+    AgentBackendRuntime {
+        backend_id: Some(backend.id.clone()),
+        harness: AgentBackendRuntimeHarness::AntigravityAcp,
+        env: Vec::new(),
+        hash: runtime_hash(backend, None, None),
+        ..Default::default()
+    }
+}
+
+pub(super) fn build_acp_runtime(
+    backend: &AgentBackendConfig,
+    _model: Option<&str>,
+) -> Result<AgentBackendRuntime, String> {
+    let command = backend
+        .command
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "ACP backend `{}` is missing a command in Settings → Models",
+                backend.label
+            )
+        })?;
+    Ok(AgentBackendRuntime {
+        backend_id: Some(backend.id.clone()),
+        harness: AgentBackendRuntimeHarness::Acp,
+        env: Vec::new(),
+        hash: runtime_hash(backend, None, None),
+        acp_command: Some(command.to_string()),
+        acp_args: backend.args.clone(),
+        acp_label: Some(backend.label.clone()),
+    })
 }
 
 async fn build_claude_code_runtime(
@@ -100,6 +168,23 @@ async fn build_claude_code_runtime(
     } else {
         load_secure_secret(SECRET_BUCKET, &backend.id)?
     };
+    if backend.kind == AgentBackendKind::OpenAiApi {
+        // The card's endpoint may speak Anthropic Messages, which Claude
+        // Code uses natively: then there is nothing to translate and the
+        // gateway is skipped. See `api_protocol`.
+        if let Some(secret) = secret.as_deref()
+            && detect_api_protocol_if_unknown(backend, secret).await
+            && let Ok(db) = Database::open(&state.db_path)
+            && let Ok(mut all) = load_backend_configs(&db)
+            && let Some(slot) = all.iter_mut().find(|item| item.id == backend.id)
+        {
+            slot.detected_api_protocol = backend.detected_api_protocol;
+            let _ = save_backend_configs(&db, &all);
+        }
+        if uses_anthropic_messages(backend) {
+            return build_anthropic_messages_runtime(backend, model, secret);
+        }
+    }
     if backend.kind.needs_gateway() {
         return build_claude_code_gateway_runtime(state, backend, model, secret).await;
     }
@@ -155,6 +240,7 @@ async fn build_claude_code_gateway_runtime(
         harness: AgentBackendRuntimeHarness::ClaudeCode,
         env,
         hash,
+        ..Default::default()
     })
 }
 
@@ -202,7 +288,19 @@ pub(super) fn build_claude_code_direct_runtime(
         harness: AgentBackendRuntimeHarness::ClaudeCode,
         env,
         hash: runtime_hash(backend, secret.as_deref(), model),
+        ..Default::default()
     }
+}
+
+/// The kind of the configured backend `backend_id` (as carried on a resolved
+/// [`AgentBackendRuntime`]), for usage attribution. `None` when it is not
+/// configured or the settings cannot be read.
+pub fn backend_kind_for_id(db: &Database, backend_id: &str) -> Option<AgentBackendKind> {
+    load_backend_configs(db)
+        .ok()?
+        .into_iter()
+        .find(|backend| backend.id == backend_id)
+        .map(|backend| backend.kind)
 }
 
 pub fn resolve_backend_request_defaults(
@@ -270,6 +368,16 @@ pub fn resolve_backend_request_defaults(
     if !alternative_backends_enabled && !is_always_on_alt_backend(backend.kind) {
         return Ok((None, default_model));
     }
+    // A stored Antigravity default with its switch off falls back to
+    // Claude Code instead of failing the run. Its model is dropped too, or
+    // model inference would route the run straight back to Antigravity.
+    if is_antigravity_gate_backend(backend) && !antigravity_enabled(db)? {
+        let default_model = default_model.filter(|model| {
+            !backend_models_contain(backend, model)
+                && backend.default_model.as_deref() != Some(model.as_str())
+        });
+        return Ok((None, default_model));
+    }
 
     let model = default_model
         .filter(|model| backend_models_contain(backend, model))
@@ -330,7 +438,12 @@ async fn hydrate_gateway_models_for_runtime(
 
     let discovered = discover_models(backend).await?;
     if !discovered.is_empty() {
-        backend.manual_models.clear();
+        // OpenAI API manual entries are user-entered custom model ids and
+        // must outlive a re-discovery, or selecting one would fail the
+        // "not reported by the backend" check below.
+        if discovery_replaces_manual_models(backend.kind) {
+            backend.manual_models.clear();
+        }
         backend.discovered_models = discovered;
     }
 

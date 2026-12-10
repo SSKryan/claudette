@@ -1,3 +1,6 @@
+mod stdout_dispatch;
+mod subagents;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,6 +15,8 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
 use super::environment::build_agent_command;
+use super::provider_subagents::ChildApprovals;
+use super::review_gate;
 use super::{
     AgentEvent, AssistantMessage, ContentBlock, ControlRequestInner, Delta, FileAttachment,
     InnerStreamEvent, StartContentBlock, StreamEvent, TokenUsage, TurnHandle,
@@ -21,6 +26,10 @@ type CodexStdin = Arc<tokio::sync::Mutex<ChildStdin>>;
 type PendingRequests = Arc<tokio::sync::Mutex<BTreeMap<JsonRpcId, PendingCodexRequest>>>;
 type TurnOutputBuffer = Arc<tokio::sync::Mutex<CodexTurnOutput>>;
 const MAX_CODEX_STDOUT_PREAMBLE_LINES: usize = 256;
+const MAX_CODEX_MODEL_PAGES: usize = 20;
+const CODEX_INIT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const CODEX_CONTROL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const CODEX_STDERR_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
 struct PendingCodexRequest {
     method: String,
@@ -54,9 +63,19 @@ pub struct CodexAppServerOptions {
     pub reasoning_effort: Option<String>,
     pub resume_thread_id: Option<String>,
     pub custom_instructions: Option<String>,
+    pub additional_dirs: Vec<String>,
     pub mcp_config: Option<String>,
     pub workspace_env: Option<crate::env::WorkspaceEnv>,
     pub resolved_env: Option<crate::env_provider::ResolvedEnv>,
+    /// Chat identity for `claudette agent run`. Also forwarded to Codex
+    /// shell commands through `shell_environment_policy.set` in each
+    /// thread's `config` (never argv, which other local users can read).
+    pub agent_identity: Option<crate::child_run::AgentIdentity>,
+    /// Short-lived control/discovery probe mode: disables plugins and
+    /// project-root config discovery so probes neither leak marketplace
+    /// subprocesses nor have their global model catalog overridden by an
+    /// unrelated repo's `.codex/config.toml`.
+    pub probe_mode: bool,
 }
 
 impl Default for CodexAppServerOptions {
@@ -69,15 +88,19 @@ impl Default for CodexAppServerOptions {
             reasoning_effort: None,
             resume_thread_id: None,
             custom_instructions: None,
+            additional_dirs: Vec::new(),
             mcp_config: None,
             workspace_env: None,
             resolved_env: None,
+            agent_identity: None,
+            probe_mode: false,
         }
     }
 }
 
 pub struct CodexAppServerSession {
     pid: u32,
+    child_approvals: ChildApprovals,
     stdin: Option<CodexStdin>,
     event_tx: broadcast::Sender<AgentEvent>,
     /// Side-channel for `account/rateLimits/updated` notifications and
@@ -106,7 +129,10 @@ pub struct CodexAppServerSession {
     reasoning_effort: Option<String>,
     resume_thread_id: Option<String>,
     custom_instructions: Option<String>,
+    additional_dirs: Vec<String>,
     mcp_config: Option<String>,
+    /// Sent with every `thread/start`/`thread/resume`; `None` for probes.
+    agent_identity: Option<crate::child_run::AgentIdentity>,
     thread_id: Arc<tokio::sync::Mutex<Option<String>>>,
     active_turn_id: Arc<tokio::sync::Mutex<Option<String>>>,
     /// True only for an explicit `/compact` turn started through
@@ -134,10 +160,7 @@ impl CodexAppServerSession {
         crate::missing_cli::precheck_cwd(working_dir)?;
 
         let codex_path = super::binary::resolve_codex_path().await;
-        let args = codex_app_server_args()
-            .into_iter()
-            .map(str::to_string)
-            .collect::<Vec<_>>();
+        let args = codex_launch_args(&options);
         let built_command = build_agent_command(
             codex_path.as_os_str(),
             &args,
@@ -150,9 +173,12 @@ impl CodexAppServerSession {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
 
+        crate::process::sanitize_codex_subprocess_env(&mut cmd);
+
         if let Some(env) = options.workspace_env.as_ref() {
             env.apply(&mut cmd);
         }
+        crate::child_run::apply_agent_identity(&mut cmd, options.agent_identity.as_ref());
 
         let mut child = cmd.spawn().map_err(|e| {
             crate::missing_cli::map_spawn_err(&e, "codex", || {
@@ -181,9 +207,14 @@ impl CodexAppServerSession {
         // snapshots without harm — the cache always reflects whichever
         // value arrived last.
         let (rate_limits_tx, _) = broadcast::channel(16);
+        let agent_identity = options.agent_identity.filter(|_| !options.probe_mode);
+        let child_auth = agent_identity
+            .as_ref()
+            .map(|identity| identity.child_auth().to_string());
         let session = Self {
             pid,
             stdin: Some(Arc::new(tokio::sync::Mutex::new(stdin))),
+            child_approvals: ChildApprovals::default(),
             event_tx,
             rate_limits_tx,
             pending: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
@@ -196,8 +227,13 @@ impl CodexAppServerSession {
             fast_mode: options.fast_mode,
             reasoning_effort: normalize_codex_reasoning_effort(options.reasoning_effort.as_deref()),
             resume_thread_id: options.resume_thread_id,
-            custom_instructions: options.custom_instructions,
+            custom_instructions: crate::session_dirs::append_additional_dirs_instructions(
+                options.custom_instructions.as_deref(),
+                &options.additional_dirs,
+            ),
+            additional_dirs: options.additional_dirs,
             mcp_config: options.mcp_config,
+            agent_identity,
             thread_id: Arc::new(tokio::sync::Mutex::new(None)),
             active_turn_id: Arc::new(tokio::sync::Mutex::new(None)),
             manual_compaction_in_flight: Arc::new(AtomicBool::new(false)),
@@ -205,8 +241,8 @@ impl CodexAppServerSession {
         };
 
         session.spawn_stdout_reader(stdout);
-        session.spawn_stderr_reader(stderr);
-        session.spawn_exit_watcher(child);
+        let stderr_task = session.spawn_stderr_reader(stderr, child_auth);
+        session.spawn_exit_watcher(child, stderr_task);
         let _ = session.event_tx.send(codex_command_line_event());
         if let Err(err) = session.initialize(client_version).await {
             fail_pending_requests(&session.pending, "Codex app-server initialize failed").await;
@@ -257,6 +293,7 @@ impl CodexAppServerSession {
         Self {
             pid,
             stdin: None,
+            child_approvals: ChildApprovals::default(),
             event_tx,
             rate_limits_tx,
             pending: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
@@ -270,7 +307,9 @@ impl CodexAppServerSession {
             reasoning_effort: None,
             resume_thread_id: None,
             custom_instructions: None,
+            additional_dirs: Vec::new(),
             mcp_config: None,
+            agent_identity: None,
             thread_id: Arc::new(tokio::sync::Mutex::new(None)),
             active_turn_id: Arc::new(tokio::sync::Mutex::new(None)),
             manual_compaction_in_flight: Arc::new(AtomicBool::new(false)),
@@ -280,6 +319,10 @@ impl CodexAppServerSession {
 
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    pub(super) fn child_control_replay(&self) -> super::ChildControlReplay {
+        self.child_approvals.replay("codex")
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<AgentEvent> {
@@ -345,18 +388,21 @@ impl CodexAppServerSession {
         let mut broadcast_rx = self.event_tx.subscribe();
         let thread_id = self.ensure_thread().await?;
         let response = self
-            .send_request(build_turn_start_request(CodexTurnStartRequest {
-                id: self.next_id(),
-                thread_id: &thread_id,
-                prompt,
-                cwd: &self.working_dir,
-                model: self.model.as_deref(),
-                permission_level: self.permission_level,
-                plan_mode: self.plan_mode,
-                fast_mode: self.fast_mode,
-                reasoning_effort: self.reasoning_effort.as_deref(),
-                attachments,
-            }))
+            .send_request(build_turn_start_request_with_dirs(
+                CodexTurnStartRequest {
+                    id: self.next_id(),
+                    thread_id: &thread_id,
+                    prompt,
+                    cwd: &self.working_dir,
+                    model: self.model.as_deref(),
+                    permission_level: self.permission_level,
+                    plan_mode: self.plan_mode,
+                    fast_mode: self.fast_mode,
+                    reasoning_effort: self.reasoning_effort.as_deref(),
+                    attachments,
+                },
+                &self.additional_dirs,
+            ))
             .await?;
         let turn_id = turn_id_from_response(&response)?;
         *self.active_turn_id.lock().await = Some(turn_id);
@@ -536,7 +582,10 @@ impl CodexAppServerSession {
         refresh_token: bool,
     ) -> Result<CodexAppServerAccountStatus, String> {
         let response = self
-            .send_request(build_account_read_request(self.next_id(), refresh_token))
+            .send_request_with_timeout(
+                build_account_read_request(self.next_id(), refresh_token),
+                Some(CODEX_CONTROL_REQUEST_TIMEOUT),
+            )
             .await?;
         account_status_from_response(&response)
     }
@@ -548,7 +597,10 @@ impl CodexAppServerSession {
     /// fresh after this initial seed; see [`CodexNotificationEvent::RateLimitsUpdated`].
     pub async fn read_rate_limits(&self) -> Result<GetAccountRateLimitsResponse, String> {
         let response = self
-            .send_request(build_account_rate_limits_read_request(self.next_id()))
+            .send_request_with_timeout(
+                build_account_rate_limits_read_request(self.next_id()),
+                Some(CODEX_CONTROL_REQUEST_TIMEOUT),
+            )
             .await?;
         rate_limits_from_response(&response)
     }
@@ -556,16 +608,19 @@ impl CodexAppServerSession {
     pub async fn list_models(&self) -> Result<Vec<CodexAppServerModel>, String> {
         let mut cursor: Option<String> = None;
         let mut models = Vec::new();
-        loop {
+        for _ in 0..MAX_CODEX_MODEL_PAGES {
             let response = self
-                .send_request(build_model_list_request(self.next_id(), cursor.as_deref()))
+                .send_request_with_timeout(
+                    build_model_list_request(self.next_id(), cursor.as_deref()),
+                    Some(CODEX_CONTROL_REQUEST_TIMEOUT),
+                )
                 .await?;
             let page = model_list_from_response(&response)?;
             models.extend(page.models);
-            cursor = page.next_cursor;
-            if cursor.is_none() {
+            if page.next_cursor.is_none() || page.next_cursor == cursor {
                 break;
             }
+            cursor = page.next_cursor;
         }
         Ok(models)
     }
@@ -582,12 +637,16 @@ impl CodexAppServerSession {
             .as_ref()
             .ok_or_else(|| "Codex app-server stdin is not available".to_string())?;
         let mut stdin = stdin.lock().await;
-        write_jsonrpc_message(&mut *stdin, &server_response).await
+        write_jsonrpc_message(&mut *stdin, &server_response).await?;
+        self.child_approvals
+            .answered(request_id, "codex", &self.event_tx);
+        Ok(())
     }
 
     async fn initialize(&self, client_version: &str) -> Result<(), String> {
         let request = build_initialize_request(self.next_id(), client_version);
-        self.send_request(request).await?;
+        self.send_request_with_timeout(request, Some(CODEX_INIT_REQUEST_TIMEOUT))
+            .await?;
         self.send_notification(build_initialized_notification())
             .await
     }
@@ -622,10 +681,19 @@ impl CodexAppServerSession {
             reasoning_effort: self.reasoning_effort.as_deref(),
             custom_instructions: self.custom_instructions.as_deref(),
             mcp_config: self.mcp_config.as_deref(),
+            agent_identity: self.agent_identity.as_ref(),
         }
     }
 
     async fn send_request(&self, request: JsonRpcRequest) -> Result<JsonRpcResponse, String> {
+        self.send_request_with_timeout(request, None).await
+    }
+
+    async fn send_request_with_timeout(
+        &self,
+        request: JsonRpcRequest,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<JsonRpcResponse, String> {
         let stdin = self
             .stdin
             .as_ref()
@@ -650,7 +718,22 @@ impl CodexAppServerSession {
             pending.remove(&request.id);
             return Err(err);
         }
-        match rx.await.map_err(|_| {
+        let awaited = match timeout {
+            Some(limit) => match tokio::time::timeout(limit, rx).await {
+                Ok(result) => result,
+                Err(_) => {
+                    let mut pending = self.pending.lock().await;
+                    pending.remove(&request.id);
+                    return Err(format!(
+                        "Codex app-server `{}` timed out after {}s",
+                        request.method,
+                        limit.as_secs()
+                    ));
+                }
+            },
+            None => rx.await,
+        };
+        match awaited.map_err(|_| {
             format!(
                 "Codex app-server response channel closed for `{}`",
                 request.method
@@ -662,9 +745,12 @@ impl CodexAppServerSession {
                     self.auth_expired.store(true, Ordering::SeqCst);
                     return Err(CODEX_AUTH_EXPIRED_MESSAGE.to_string());
                 }
-                Err(format!(
-                    "Codex app-server `{}` failed: {}",
-                    request.method, error.error.message
+                Err(codex_request_error_message(
+                    &request.method,
+                    &error.error.message,
+                    self.agent_identity
+                        .as_ref()
+                        .map(crate::child_run::AgentIdentity::child_auth),
                 ))
             }
         }
@@ -685,31 +771,36 @@ impl CodexAppServerSession {
 
     fn spawn_stdout_reader(&self, stdout: tokio::process::ChildStdout) {
         let event_tx = self.event_tx.clone();
+        let approvals = self.child_approvals.clone();
         let rate_limits_tx = self.rate_limits_tx.clone();
         let pending = self.pending.clone();
         let stdin = self.stdin.clone();
         let active_turn_id = self.active_turn_id.clone();
         let manual_compaction_in_flight = self.manual_compaction_in_flight.clone();
         let turn_output = self.turn_output.clone();
+        let thread_id = self.thread_id.clone();
+        let resume_thread = self.resume_thread_id.clone();
         let pid = self.pid;
+        let mut dispatch = stdout_dispatch::StdoutDispatch {
+            pid,
+            level: self.permission_level,
+            worktree: self.working_dir.clone(),
+            event_tx: event_tx.clone(),
+            rate_limits_tx,
+            pending: pending.clone(),
+            stdin,
+            active_turn_id,
+            manual_compaction_in_flight,
+            turn_output,
+            thread_id,
+            resume_thread,
+            children: subagents::ChildThreads::new(approvals),
+        };
         tokio::spawn(async move {
             let mut reader = tokio::io::BufReader::new(stdout);
             loop {
                 match read_jsonrpc_message(&mut reader).await {
-                    Ok(Some(message)) => {
-                        route_app_server_message(
-                            pid,
-                            &event_tx,
-                            &rate_limits_tx,
-                            &pending,
-                            stdin.as_ref(),
-                            Some(&active_turn_id),
-                            Some(&manual_compaction_in_flight),
-                            Some(&turn_output),
-                            message,
-                        )
-                        .await;
-                    }
+                    Ok(Some(message)) => dispatch.dispatch(message).await,
                     Ok(None) => {
                         fail_pending_requests(
                             &pending,
@@ -735,7 +826,13 @@ impl CodexAppServerSession {
         });
     }
 
-    fn spawn_stderr_reader(&self, stderr: tokio::process::ChildStderr) {
+    /// `child_auth` is this session's credential; every line is scrubbed of
+    /// it before it is logged, matched or forwarded.
+    fn spawn_stderr_reader(
+        &self,
+        stderr: tokio::process::ChildStderr,
+        child_auth: Option<String>,
+    ) -> tokio::task::JoinHandle<()> {
         let event_tx = self.event_tx.clone();
         let pending = self.pending.clone();
         let auth_expired = self.auth_expired.clone();
@@ -750,6 +847,15 @@ impl CodexAppServerSession {
                     Ok(_) => {
                         let line = line.trim();
                         if line.is_empty() {
+                            continue;
+                        }
+                        let scrubbed = scrub_codex_stderr_line(line, child_auth.as_deref());
+                        let line = scrubbed.as_ref();
+                        if codex_stderr_indicates_missing_app_server(line) {
+                            fail_pending_requests(&pending, CODEX_MISSING_APP_SERVER_MESSAGE).await;
+                            let _ = event_tx.send(AgentEvent::Stderr(
+                                CODEX_MISSING_APP_SERVER_MESSAGE.to_string(),
+                            ));
                             continue;
                         }
                         // Codex's own login subsystem emits these phrases on
@@ -811,7 +917,7 @@ impl CodexAppServerSession {
                     }
                 }
             }
-        });
+        })
     }
 
     /// True once the stderr reader has flagged the session as terminally
@@ -822,12 +928,21 @@ impl CodexAppServerSession {
         self.auth_expired.load(Ordering::SeqCst)
     }
 
-    fn spawn_exit_watcher(&self, mut child: tokio::process::Child) {
+    fn spawn_exit_watcher(
+        &self,
+        mut child: tokio::process::Child,
+        stderr_task: tokio::task::JoinHandle<()>,
+    ) {
         let event_tx = self.event_tx.clone();
+        let approvals = self.child_approvals.clone();
         let pending = self.pending.clone();
         tokio::spawn(async move {
             let status = child.wait().await.ok().and_then(|status| status.code());
+            // Give the stderr reader a brief window to flush final diagnostic
+            // lines (version/auth errors) before signaling ProcessExited.
+            let _ = tokio::time::timeout(CODEX_STDERR_DRAIN_TIMEOUT, stderr_task).await;
             fail_pending_requests(&pending, "Codex app-server process exited").await;
+            approvals.closed(&event_tx);
             let _ = event_tx.send(AgentEvent::ProcessExited(status));
         });
     }
@@ -1017,6 +1132,16 @@ async fn route_app_server_message(
 /// token has been rotated out from under us. The exact phrasing matches
 /// what the UI surfaces verbatim — keep it short and actionable.
 pub(crate) const CODEX_AUTH_EXPIRED_MESSAGE: &str = "Codex authentication expired. Run /login (or `codex login` in a terminal), then send the message again.";
+const CODEX_MISSING_APP_SERVER_MESSAGE: &str = "Installed Codex CLI does not support `app-server`. Update Codex CLI (`npm install -g @openai/codex@latest`) and retry.";
+
+/// Recognise stderr lines from older Codex CLIs that predate `app-server`.
+pub(crate) fn codex_stderr_indicates_missing_app_server(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("app-server")
+        && (lower.contains("unrecognized subcommand")
+            || lower.contains("unexpected argument")
+            || lower.contains("invalid subcommand"))
+}
 
 /// Recognise stderr lines emitted by Codex's `codex_login::auth::manager`
 /// and `codex_api::endpoint::responses_websocket` subsystems that indicate
@@ -1024,17 +1149,37 @@ pub(crate) const CODEX_AUTH_EXPIRED_MESSAGE: &str = "Codex authentication expire
 /// Substring match because the lines are wrapped in ANSI escapes and a
 /// timestamp prefix that varies per call.
 pub(crate) fn codex_stderr_indicates_auth_expiry(line: &str) -> bool {
-    line.contains("Failed to refresh token")
-        || line.contains("Please log out and sign in again")
+    let lower = line.to_ascii_lowercase();
+    // API-key users cannot query ChatGPT rate limits; that refusal is expected
+    // and must not invalidate an otherwise working API-key session.
+    if lower.contains("chatgpt authentication required to read rate limits") {
+        return false;
+    }
+    lower.contains("failed to refresh token")
+        || lower.contains("please log out and sign in again")
+        || lower.contains("access token could not be refreshed")
+        || lower.contains("authentication session could not be refreshed")
+        || lower.contains("refresh token has expired")
+        || lower.contains("refresh token was already used")
+        || lower.contains("refresh token was revoked")
+        || lower.contains("you have since logged out or signed in to another account")
+        || lower.contains("please reauthenticate")
+        || lower.contains("token_revoked")
+        || lower.contains("token_expired")
+        || lower.contains("token_invalidated")
+        || lower.contains("invalidated oauth token")
         || (line.contains("401 Unauthorized")
             && (line.contains("wss://chatgpt.com/backend-api/codex/responses")
                 || line.contains("wss://api.openai.com/v1/responses")))
 }
 
 fn codex_error_indicates_auth_expiry(message: &str) -> bool {
-    message
-        .to_ascii_lowercase()
-        .contains("codex account authentication required")
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("chatgpt authentication required to read rate limits") {
+        return false;
+    }
+    lower.contains("codex account authentication required")
+        || codex_stderr_indicates_auth_expiry(message)
 }
 
 async fn fail_pending_requests(pending: &PendingRequests, reason: &str) {
@@ -1070,12 +1215,24 @@ pub enum JsonRpcMessage {
     Error(JsonRpcError),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct JsonRpcRequest {
     pub id: JsonRpcId,
     pub method: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<Value>,
+}
+
+/// Omits `params`: a `thread/start`/`thread/resume` request carries the
+/// child-run credential in its `config`.
+impl std::fmt::Debug for JsonRpcRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsonRpcRequest")
+            .field("id", &self.id)
+            .field("method", &self.method)
+            .field("params", &self.params.as_ref().map(|_| "<omitted>"))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1169,6 +1326,9 @@ impl CodexResponseRouter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodexPermissionLevel {
     Readonly,
+    /// Factory reviewers: exactly the `readonly` mapping, but every approval
+    /// Codex raises is answered by `review_gate`, never the owner (T27).
+    Review,
     Standard,
     Full,
 }
@@ -1190,7 +1350,7 @@ pub enum CodexSandboxMode {
     DangerFullAccess,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum CodexSandboxPolicy {
     DangerFullAccess,
@@ -1201,10 +1361,12 @@ pub enum CodexSandboxPolicy {
     #[serde(rename_all = "camelCase")]
     WorkspaceWrite {
         network_access: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        writable_roots: Vec<String>,
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodexPermissionMapping {
     pub approval_policy: CodexApprovalPolicy,
     pub thread_sandbox: CodexSandboxMode,
@@ -1214,7 +1376,16 @@ pub struct CodexPermissionMapping {
 impl CodexPermissionLevel {
     pub fn from_claudette_level(level: &str) -> Self {
         match level {
+            // `review` (factory reviewers) uses the read-only sandbox, like
+            // `readonly`. Codex has no tool allowlist: a review session relies
+            // on Codex's own read-only sandbox, which runs read-only commands
+            // (`git diff`, `rg`, `ls`) but blocks file writes and network
+            // access, so `gh` cannot reach GitHub at this level. Its
+            // approvals (policy `untrusted`, as `readonly`) are answered by
+            // `review_gate`, never the owner. Policy `never` cannot be used:
+            // Codex then declines MCP calls itself, `report_submit` included.
             "readonly" => Self::Readonly,
+            "review" => Self::Review,
             "standard" => Self::Standard,
             "full" => Self::Full,
             _ => Self::Readonly,
@@ -1222,8 +1393,12 @@ impl CodexPermissionLevel {
     }
 
     pub fn mapping(self) -> CodexPermissionMapping {
+        self.mapping_with_dirs(&[])
+    }
+
+    pub fn mapping_with_dirs(self, additional_dirs: &[String]) -> CodexPermissionMapping {
         match self {
-            Self::Readonly => CodexPermissionMapping {
+            Self::Readonly | Self::Review => CodexPermissionMapping {
                 approval_policy: CodexApprovalPolicy::UnlessTrusted,
                 thread_sandbox: CodexSandboxMode::ReadOnly,
                 turn_sandbox_policy: CodexSandboxPolicy::ReadOnly {
@@ -1235,6 +1410,7 @@ impl CodexPermissionLevel {
                 thread_sandbox: CodexSandboxMode::WorkspaceWrite,
                 turn_sandbox_policy: CodexSandboxPolicy::WorkspaceWrite {
                     network_access: false,
+                    writable_roots: additional_dirs.to_vec(),
                 },
             },
             Self::Full => CodexPermissionMapping {
@@ -1606,6 +1782,60 @@ pub fn codex_app_server_args() -> [&'static str; 3] {
     ["app-server", "--listen", "stdio://"]
 }
 
+pub fn codex_app_server_args_for_probe(probe_mode: bool) -> Vec<&'static str> {
+    if probe_mode {
+        vec![
+            "-c",
+            "approval_policy=never",
+            "-c",
+            "features.plugins=false",
+            "-c",
+            "project_root_markers=[]",
+            "app-server",
+            "--listen",
+            "stdio://",
+        ]
+    } else {
+        codex_app_server_args().to_vec()
+    }
+}
+
+/// Full app-server argv. Codex hands shell commands an env built from its
+/// `shell_environment_policy`, not its own process env, so the workspace
+/// vars are also passed as `-c ...set.<VAR>=` overrides (global flags, so
+/// before `app-server`). The identity vars, which include the child-run
+/// credential, go in each thread's `config` instead, because argv is visible
+/// to other local users. Probes get neither.
+fn codex_launch_args(options: &CodexAppServerOptions) -> Vec<String> {
+    let mut args = if options.probe_mode {
+        Vec::new()
+    } else {
+        crate::child_run::codex_shell_env_config_args(options.workspace_env.as_ref())
+    };
+    args.extend(
+        codex_app_server_args_for_probe(options.probe_mode)
+            .into_iter()
+            .map(str::to_string),
+    );
+    args
+}
+
+/// Codex can echo its config overrides (and so the child-run credential) in
+/// errors. Applied to every stderr line before it is logged or forwarded.
+fn scrub_codex_stderr_line<'a>(
+    line: &'a str,
+    child_auth: Option<&str>,
+) -> std::borrow::Cow<'a, str> {
+    crate::child_run::redact_child_auth_text(line, child_auth)
+}
+
+/// A failed request's error. Codex can echo a thread's config (and so the
+/// child-run credential) in a `thread/start`/`thread/resume` error.
+fn codex_request_error_message(method: &str, message: &str, child_auth: Option<&str>) -> String {
+    let message = crate::child_run::redact_child_auth_text(message, child_auth);
+    format!("Codex app-server `{method}` failed: {message}")
+}
+
 pub fn build_initialize_request(id: i64, client_version: &str) -> JsonRpcRequest {
     JsonRpcRequest {
         id: JsonRpcId::Integer(id),
@@ -1639,12 +1869,14 @@ pub struct CodexThreadRequestParams<'a> {
     pub reasoning_effort: Option<&'a str>,
     pub custom_instructions: Option<&'a str>,
     pub mcp_config: Option<&'a str>,
+    /// Sent as `shell_environment_policy.set` in the thread `config`.
+    pub agent_identity: Option<&'a crate::child_run::AgentIdentity>,
 }
 
 pub fn build_thread_start_request(id: i64, params: CodexThreadRequestParams<'_>) -> JsonRpcRequest {
     let mapping = params.permission_level.mapping();
     let service_tier = params.fast_mode.then_some("priority");
-    let config = codex_thread_config(params.reasoning_effort, params.mcp_config);
+    let config = codex_thread_config(&params);
     JsonRpcRequest {
         id: JsonRpcId::Integer(id),
         method: "thread/start".to_string(),
@@ -1670,7 +1902,7 @@ pub fn build_thread_resume_request(
 ) -> JsonRpcRequest {
     let mapping = params.permission_level.mapping();
     let service_tier = params.fast_mode.then_some("priority");
-    let config = codex_thread_config(params.reasoning_effort, params.mcp_config);
+    let config = codex_thread_config(&params);
     JsonRpcRequest {
         id: JsonRpcId::Integer(id),
         method: "thread/resume".to_string(),
@@ -1689,14 +1921,22 @@ pub fn build_thread_resume_request(
     }
 }
 
-fn codex_thread_config(reasoning_effort: Option<&str>, mcp_config: Option<&str>) -> Option<Value> {
+fn codex_thread_config(params: &CodexThreadRequestParams<'_>) -> Option<Value> {
     let mut config = serde_json::Map::new();
-    if let Some(effort) = reasoning_effort {
+    if let Some(effort) = params.reasoning_effort {
         config.insert("model_reasoning_effort".to_string(), json!(effort));
     }
-    if let Some(servers) = mcp_config.and_then(codex_mcp_servers_from_claude_config) {
+    if let Some(servers) = params
+        .mcp_config
+        .and_then(codex_mcp_servers_from_claude_config)
+    {
         config.insert("mcp_servers".to_string(), servers);
     }
+    // Dotted keys, not a nested `shell_environment_policy` object: nested
+    // would replace the argv `-c ...set.*` workspace vars.
+    config.extend(crate::child_run::codex_thread_shell_env_entries(
+        params.agent_identity,
+    ));
     (!config.is_empty()).then_some(Value::Object(config))
 }
 
@@ -1752,7 +1992,14 @@ pub struct CodexTurnStartRequest<'a> {
 }
 
 pub fn build_turn_start_request(params: CodexTurnStartRequest<'_>) -> JsonRpcRequest {
-    let mapping = params.permission_level.mapping();
+    build_turn_start_request_with_dirs(params, &[])
+}
+
+pub fn build_turn_start_request_with_dirs(
+    params: CodexTurnStartRequest<'_>,
+    additional_dirs: &[String],
+) -> JsonRpcRequest {
+    let mapping = params.permission_level.mapping_with_dirs(additional_dirs);
     let service_tier = params.fast_mode.then_some("priority");
     let collaboration_mode =
         codex_collaboration_mode(params.plan_mode, params.model, params.reasoning_effort);
@@ -2308,7 +2555,9 @@ fn flush_text_buffer(buffer: &mut CodexTurnOutput) -> Option<AgentEvent> {
     Some(AgentEvent::Stream(StreamEvent::Assistant {
         message: AssistantMessage {
             content: vec![ContentBlock::Text { text }],
+            model: None,
         },
+        parent_tool_use_id: None,
     }))
 }
 
@@ -2326,7 +2575,9 @@ fn flush_thinking_buffer(buffer: &mut CodexTurnOutput) -> Option<AgentEvent> {
     Some(AgentEvent::Stream(StreamEvent::Assistant {
         message: AssistantMessage {
             content: vec![ContentBlock::Thinking { thinking }],
+            model: None,
         },
+        parent_tool_use_id: None,
     }))
 }
 
@@ -2355,6 +2606,7 @@ async fn map_notification_to_agent_events_for_route(
             uuid: None,
             is_replay: false,
             is_synthetic: true,
+            parent_tool_use_id: None,
         })];
     }
 
@@ -2566,6 +2818,7 @@ fn map_notification_to_agent_events_with_context(
                 uuid: None,
                 is_replay: false,
                 is_synthetic: true,
+                parent_tool_use_id: None,
             })]
         }
         CodexNotificationEvent::TokenUsageUpdated { usage, .. } => {
@@ -2580,6 +2833,8 @@ fn map_notification_to_agent_events_with_context(
                 total_cost_usd: None,
                 duration_ms,
                 usage: None,
+                model_usage: None,
+                is_error: None,
             })]
         }
         CodexNotificationEvent::TurnFailed { message, .. } => {
@@ -2589,6 +2844,8 @@ fn map_notification_to_agent_events_with_context(
                 total_cost_usd: None,
                 duration_ms: None,
                 usage: None,
+                model_usage: None,
+                is_error: None,
             })]
         }
         CodexNotificationEvent::TurnPlanUpdated {
@@ -2691,6 +2948,7 @@ fn map_codex_plan_updated_to_agent_events(
             uuid: None,
             is_replay: false,
             is_synthetic: true,
+            parent_tool_use_id: None,
         }),
     ]
 }
@@ -2803,6 +3061,7 @@ fn map_codex_item_completed_to_agent_events(
             uuid: None,
             is_replay: false,
             is_synthetic: true,
+            parent_tool_use_id: None,
         }),
     ]);
     events
@@ -2825,7 +3084,9 @@ fn map_codex_plan_item_to_agent_events(item: &Value) -> Vec<AgentEvent> {
                 content: vec![ContentBlock::Text {
                     text: plan_text.clone(),
                 }],
+                model: None,
             },
+            parent_tool_use_id: None,
         }),
         AgentEvent::Stream(StreamEvent::ControlRequest {
             request_id: format!("synthetic-codex-plan-{tool_use_id}"),
@@ -2917,6 +3178,8 @@ fn codex_compaction_finish_event() -> AgentEvent {
         total_cost_usd: None,
         duration_ms: None,
         usage: None,
+        model_usage: None,
+        is_error: None,
     })
 }
 
@@ -3645,6 +3908,35 @@ mod tests {
         assert_eq!(value, json!({"method": "initialized"}));
     }
 
+    /// `review` is its own level (so `review_gate` answers its approvals) but
+    /// gets exactly the `readonly` sandbox, network off, and approval policy
+    /// `untrusted`: with `never`, Codex declines MCP calls itself, so a
+    /// reviewer could not call `report_submit` (seen live, T27). Replaces the
+    /// pre-T27 `review_level_maps_like_readonly`.
+    #[test]
+    fn review_level_is_distinct_but_maps_like_readonly() {
+        let review = CodexPermissionLevel::from_claudette_level("review");
+        let readonly = CodexPermissionLevel::from_claudette_level("readonly");
+        assert_eq!(review, CodexPermissionLevel::Review);
+        assert_eq!(readonly, CodexPermissionLevel::Readonly);
+        let dirs = vec!["/extra".to_string()];
+        assert_eq!(review.mapping(), readonly.mapping());
+        assert_eq!(
+            review.mapping_with_dirs(&dirs),
+            readonly.mapping_with_dirs(&dirs)
+        );
+        assert_eq!(
+            review.mapping(),
+            CodexPermissionMapping {
+                approval_policy: CodexApprovalPolicy::UnlessTrusted,
+                thread_sandbox: CodexSandboxMode::ReadOnly,
+                turn_sandbox_policy: CodexSandboxPolicy::ReadOnly {
+                    network_access: false
+                },
+            }
+        );
+    }
+
     #[test]
     fn permission_levels_map_to_codex_policy_and_sandbox() {
         assert_eq!(
@@ -3663,7 +3955,8 @@ mod tests {
                 approval_policy: CodexApprovalPolicy::OnRequest,
                 thread_sandbox: CodexSandboxMode::WorkspaceWrite,
                 turn_sandbox_policy: CodexSandboxPolicy::WorkspaceWrite {
-                    network_access: false
+                    network_access: false,
+                    writable_roots: Vec::new(),
                 },
             }
         );
@@ -3716,6 +4009,37 @@ mod tests {
         assert_eq!(value["params"]["approvalPolicy"], "on-request");
         assert_eq!(value["params"]["sandboxPolicy"]["type"], "workspaceWrite");
         assert_eq!(value["params"]["sandboxPolicy"]["networkAccess"], false);
+        assert!(
+            value["params"]["sandboxPolicy"]
+                .get("writableRoots")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn turn_start_request_with_dirs_populates_writable_roots() {
+        let extra = vec!["/extra/lib".to_string(), "/extra/docs".to_string()];
+        let request = build_turn_start_request_with_dirs(
+            CodexTurnStartRequest {
+                id: 8,
+                thread_id: "thread-1",
+                prompt: "hello",
+                cwd: Path::new("/tmp/work"),
+                model: Some("gpt-5.1-codex"),
+                permission_level: CodexPermissionLevel::Standard,
+                plan_mode: false,
+                fast_mode: false,
+                reasoning_effort: None,
+                attachments: &[],
+            },
+            &extra,
+        );
+        let value = serde_json::to_value(request).unwrap();
+        assert_eq!(value["params"]["sandboxPolicy"]["type"], "workspaceWrite");
+        assert_eq!(
+            value["params"]["sandboxPolicy"]["writableRoots"],
+            json!(["/extra/lib", "/extra/docs"])
+        );
     }
 
     #[test]
@@ -3841,6 +4165,7 @@ mod tests {
                 reasoning_effort: Some("high"),
                 custom_instructions: Some("Follow repo instructions."),
                 mcp_config: None,
+                agent_identity: None,
             },
         );
         let value = serde_json::to_value(request).unwrap();
@@ -3867,6 +4192,7 @@ mod tests {
                 mcp_config: Some(
                     r#"{"mcpServers":{"claudette":{"type":"stdio","command":"/app","args":["--agent-mcp"],"env":{"CLAUDETTE_AGENT_MCP_TOKEN":"secret"}}}}"#,
                 ),
+                agent_identity: None,
             },
         );
         let value = serde_json::to_value(request).unwrap();
@@ -3903,6 +4229,7 @@ mod tests {
                 mcp_config: Some(
                     r#"{"mcpServers":{"datadog":{"type":"http","url":"https://mcp.us3.datadoghq.com/api/unstable/mcp-server/mcp","headers":{"DD_API_KEY":"secret"}},"legacy-remote":{"url":"https://example.com/mcp"},"malformed":"not-an-object","puppeteer":{"command":"npx","args":["-y","@modelcontextprotocol/server-puppeteer"]}}}"#,
                 ),
+                agent_identity: None,
             },
         );
         let value = serde_json::to_value(request).unwrap();
@@ -3926,6 +4253,7 @@ mod tests {
                 reasoning_effort: None,
                 custom_instructions: None,
                 mcp_config: Some(r#"{"mcpServers":{"remote":{"url":"https://example.com/mcp"}}}"#),
+                agent_identity: None,
             },
         );
         let value = serde_json::to_value(request).unwrap();
@@ -3946,6 +4274,7 @@ mod tests {
                 reasoning_effort: Some("xhigh"),
                 custom_instructions: Some("Use the repo conventions."),
                 mcp_config: None,
+                agent_identity: None,
             },
         );
         let value = serde_json::to_value(request).unwrap();
@@ -4848,7 +5177,7 @@ mod tests {
         });
 
         assert_eq!(events.len(), 2);
-        let AgentEvent::Stream(StreamEvent::Assistant { message }) = &events[0] else {
+        let AgentEvent::Stream(StreamEvent::Assistant { message, .. }) = &events[0] else {
             panic!("expected assistant plan message");
         };
         let [ContentBlock::Text { text }] = message.content.as_slice() else {
@@ -5187,7 +5516,7 @@ mod tests {
         // Neither item ever sent `item/completed`, so the turn-end
         // safety drain fires: one Assistant event per kind in
         // thinking-then-text order, each carrying a single ContentBlock.
-        let AgentEvent::Stream(StreamEvent::Assistant { message }) =
+        let AgentEvent::Stream(StreamEvent::Assistant { message, .. }) =
             rx.recv().await.expect("thinking assistant event")
         else {
             panic!("expected synthesized thinking assistant event");
@@ -5196,7 +5525,7 @@ mod tests {
             &message.content[..],
             [ContentBlock::Thinking { thinking }] if thinking == "thinking"
         ));
-        let AgentEvent::Stream(StreamEvent::Assistant { message }) =
+        let AgentEvent::Stream(StreamEvent::Assistant { message, .. }) =
             rx.recv().await.expect("text assistant event")
         else {
             panic!("expected synthesized text assistant event");
@@ -5265,7 +5594,7 @@ mod tests {
         // item-id change flushes message-1 as its own Assistant event
         // BEFORE the second delta event lands, so chronological order
         // is: [delta-1, assistant(message-1), delta-2, assistant(message-2)]
-        let AgentEvent::Stream(StreamEvent::Assistant { message }) =
+        let AgentEvent::Stream(StreamEvent::Assistant { message, .. }) =
             rx.recv().await.expect("first assistant event")
         else {
             panic!("expected per-item assistant flush after item-id change");
@@ -5275,7 +5604,7 @@ mod tests {
             [ContentBlock::Text { text }] if text == "first sentence."
         ));
         let _second_delta = rx.recv().await.expect("second text delta");
-        let AgentEvent::Stream(StreamEvent::Assistant { message }) =
+        let AgentEvent::Stream(StreamEvent::Assistant { message, .. }) =
             rx.recv().await.expect("second assistant event")
         else {
             panic!("expected turn-end flush of message-2");
@@ -5340,7 +5669,7 @@ mod tests {
         }
 
         let _delta = rx.recv().await.expect("text delta");
-        let AgentEvent::Stream(StreamEvent::Assistant { message }) =
+        let AgentEvent::Stream(StreamEvent::Assistant { message, .. }) =
             rx.recv().await.expect("assistant flush on item/completed")
         else {
             panic!("expected per-item assistant flush on item/completed");
@@ -5408,7 +5737,7 @@ mod tests {
         }
 
         let _first_delta = rx.recv().await.expect("first thinking delta");
-        let AgentEvent::Stream(StreamEvent::Assistant { message }) =
+        let AgentEvent::Stream(StreamEvent::Assistant { message, .. }) =
             rx.recv().await.expect("first thinking flush")
         else {
             panic!("expected per-item thinking flush after first item/completed");
@@ -5418,7 +5747,7 @@ mod tests {
             [ContentBlock::Thinking { thinking }] if thinking == "thinking about A"
         ));
         let _second_delta = rx.recv().await.expect("second thinking delta");
-        let AgentEvent::Stream(StreamEvent::Assistant { message }) =
+        let AgentEvent::Stream(StreamEvent::Assistant { message, .. }) =
             rx.recv().await.expect("second thinking flush")
         else {
             panic!("expected per-item thinking flush after second item/completed");
@@ -5533,7 +5862,7 @@ mod tests {
         let mut assistants = Vec::new();
         while assistants.len() < 4 {
             match rx.recv().await.expect("assistant event") {
-                AgentEvent::Stream(StreamEvent::Assistant { message }) => {
+                AgentEvent::Stream(StreamEvent::Assistant { message, .. }) => {
                     assistants.push(message);
                 }
                 _ => continue,
@@ -5771,5 +6100,219 @@ mod tests {
                 "expected user-facing re-auth message, got: {err}"
             ),
         }
+    }
+
+    #[test]
+    fn child_run_codex_launch_args_never_carry_identity() {
+        // Intentional change (FU-1): the identity vars used to ride in argv
+        // as `-c shell_environment_policy.set.*`, readable by any local user
+        // via `ps`. They now go in each thread's `config`.
+        let identity = crate::child_run::ChildAuthRegistry::new().identity_for("chat-1");
+        let ws = crate::env::WorkspaceEnv {
+            workspace_name: "ws".into(),
+            workspace_id: "w1".into(),
+            workspace_path: "/wt".into(),
+            root_path: "/repo".into(),
+            default_branch: "main".into(),
+            branch_name: "feat/x".into(),
+            session_vars: Vec::new(),
+        };
+        let options = CodexAppServerOptions {
+            agent_identity: Some(identity.clone()),
+            workspace_env: Some(ws),
+            ..Default::default()
+        };
+        let args = codex_launch_args(&options);
+        for arg in &args {
+            assert!(!arg.contains(identity.child_auth()), "{arg}");
+            assert!(!arg.contains(crate::child_run::ENV_CHILD_AUTH), "{arg}");
+            assert!(
+                !arg.contains(crate::child_run::ENV_CHAT_SESSION_ID),
+                "{arg}"
+            );
+        }
+        // Workspace vars stay as global flags before the subcommand.
+        assert_eq!(args.len(), 12 + 3);
+        assert_eq!(
+            args[1],
+            "shell_environment_policy.set.CLAUDETTE_WORKSPACE_NAME='ws'"
+        );
+        assert_eq!(&args[12..], &["app-server", "--listen", "stdio://"]);
+        // The chat banner never shows the credential.
+        assert!(!codex_invocation_line().contains(identity.child_auth()));
+
+        // Probes keep their exact isolation argv and get no identity.
+        let probe = CodexAppServerOptions {
+            agent_identity: Some(identity),
+            probe_mode: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            codex_launch_args(&probe),
+            codex_app_server_args_for_probe(true)
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    fn child_run_thread_params<'a>(
+        identity: Option<&'a crate::child_run::AgentIdentity>,
+    ) -> CodexThreadRequestParams<'a> {
+        CodexThreadRequestParams {
+            model: Some("gpt-5.4"),
+            cwd: Path::new("/tmp/work"),
+            permission_level: CodexPermissionLevel::Readonly,
+            fast_mode: false,
+            reasoning_effort: Some("high"),
+            custom_instructions: None,
+            mcp_config: Some(r#"{"mcpServers":{"claudette":{"command":"/app"}}}"#),
+            agent_identity: identity,
+        }
+    }
+
+    #[test]
+    fn child_run_thread_start_and_resume_carry_identity_in_config() {
+        let identity = crate::child_run::ChildAuthRegistry::new().identity_for("chat-1");
+        let params = child_run_thread_params(Some(&identity));
+        for request in [
+            build_thread_start_request(1, params),
+            build_thread_resume_request(2, "thread-existing", params),
+        ] {
+            let value = serde_json::to_value(&request).unwrap();
+            let config = &value["params"]["config"];
+            assert_eq!(
+                config["shell_environment_policy.set.CLAUDETTE_CHAT_SESSION_ID"], "chat-1",
+                "{}",
+                request.method
+            );
+            assert_eq!(
+                config["shell_environment_policy.set.CLAUDETTE_CHILD_AUTH"],
+                identity.child_auth()
+            );
+            // Coexists with the other per-thread overrides.
+            assert_eq!(config["model_reasoning_effort"], "high");
+            assert_eq!(config["mcp_servers"]["claudette"]["command"], "/app");
+            // Dotted keys only: a nested `shell_environment_policy` object
+            // would replace the argv workspace vars' `set` table in Codex.
+            assert!(config.get("shell_environment_policy").is_none());
+            assert_eq!(config.as_object().unwrap().len(), 4);
+        }
+    }
+
+    #[test]
+    fn child_run_thread_requests_without_identity_send_no_shell_env_policy() {
+        let params = child_run_thread_params(None);
+        for request in [
+            build_thread_start_request(1, params),
+            build_thread_resume_request(2, "thread-existing", params),
+        ] {
+            let value = serde_json::to_value(&request).unwrap();
+            let config = value["params"]["config"].as_object().unwrap();
+            assert!(
+                config
+                    .keys()
+                    .all(|k| !k.starts_with("shell_environment_policy"))
+            );
+            assert!(!value.to_string().contains("CLAUDETTE_CHILD_AUTH"));
+        }
+    }
+
+    #[test]
+    fn child_run_codex_request_debug_omits_params() {
+        let identity = crate::child_run::ChildAuthRegistry::new().identity_for("chat-1");
+        let request = build_thread_start_request(1, child_run_thread_params(Some(&identity)));
+        let debug = format!("{request:?}");
+        assert!(!debug.contains(identity.child_auth()), "{debug}");
+        assert!(debug.contains("thread/start"), "{debug}");
+    }
+
+    #[test]
+    fn child_run_codex_request_errors_are_scrubbed() {
+        let secret = "f00dfeed";
+        let message = codex_request_error_message(
+            "thread/start",
+            "invalid config: shell_environment_policy.set.CLAUDETTE_CHILD_AUTH = \"f00dfeed\"",
+            Some(secret),
+        );
+        assert!(!message.contains(secret), "{message}");
+        assert!(message.starts_with("Codex app-server `thread/start` failed: "));
+        assert!(message.contains(crate::child_run::REDACTED));
+        assert_eq!(
+            codex_request_error_message("turn/start", "boom", None),
+            "Codex app-server `turn/start` failed: boom"
+        );
+    }
+
+    #[test]
+    fn child_run_codex_stderr_is_scrubbed_before_logging_or_forwarding() {
+        let secret = "f00dfeed";
+        for line in [
+            "error: invalid override shell_environment_policy.set.CLAUDETTE_CHILD_AUTH='f00dfeed'",
+            "access token could not be refreshed (env CLAUDETTE_CHILD_AUTH=f00dfeed)",
+            "warning: saw f00dfeed in config",
+        ] {
+            let scrubbed = scrub_codex_stderr_line(line, Some(secret));
+            assert!(!scrubbed.contains(secret), "{scrubbed}");
+            assert!(scrubbed.contains(crate::child_run::REDACTED), "{scrubbed}");
+        }
+        // Auth-expiry detection still sees the scrubbed line.
+        assert!(codex_stderr_indicates_auth_expiry(
+            &scrub_codex_stderr_line("access token could not be refreshed f00dfeed", Some(secret))
+        ));
+        assert_eq!(scrub_codex_stderr_line("plain", None), "plain");
+    }
+
+    #[test]
+    fn probe_mode_prepends_isolation_overrides() {
+        let normal = codex_app_server_args_for_probe(false);
+        assert_eq!(normal, vec!["app-server", "--listen", "stdio://"]);
+
+        let probe = codex_app_server_args_for_probe(true);
+        assert_eq!(
+            probe,
+            vec![
+                "-c",
+                "approval_policy=never",
+                "-c",
+                "features.plugins=false",
+                "-c",
+                "project_root_markers=[]",
+                "app-server",
+                "--listen",
+                "stdio://",
+            ]
+        );
+    }
+
+    #[test]
+    fn detects_expanded_codex_auth_expiry_and_excludes_api_key_rate_limits() {
+        for line in [
+            "access token could not be refreshed",
+            "refresh token was revoked",
+            "ERROR: token_invalidated during request",
+            "Please reauthenticate to continue",
+        ] {
+            assert!(
+                codex_stderr_indicates_auth_expiry(line),
+                "should classify as auth expiry: {line}"
+            );
+        }
+        assert!(!codex_stderr_indicates_auth_expiry(
+            "ChatGPT authentication required to read rate limits"
+        ));
+        assert!(!codex_error_indicates_auth_expiry(
+            "ChatGPT authentication required to read rate limits"
+        ));
+    }
+
+    #[test]
+    fn detects_missing_app_server_subcommand() {
+        assert!(codex_stderr_indicates_missing_app_server(
+            "error: unrecognized subcommand 'app-server'"
+        ));
+        assert!(!codex_stderr_indicates_missing_app_server(
+            "app-server listening on stdio"
+        ));
     }
 }

@@ -1,14 +1,19 @@
 // Prevents additional console window on Windows in release.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod agent_mcp_documents;
 mod agent_mcp_sink;
 mod app_info;
 mod boot_probation;
 mod claude_teammate_bridge;
 mod commands;
+mod doc_protocol;
+mod document_events;
 mod ipc;
+mod ipc_documents;
 mod mdns;
 mod missing_cli;
+mod mobile_rpc;
 #[cfg(target_os = "macos")]
 mod notification_macos;
 mod ops_hooks;
@@ -16,7 +21,14 @@ mod ops_hooks;
 mod platform_speech;
 mod pty;
 mod pty_tracker;
+#[cfg(feature = "server")]
+mod relay_host;
+mod relay_people;
+mod relay_ui;
 mod remote;
+#[cfg(feature = "server")]
+mod remote_host;
+mod remote_pty;
 mod state;
 mod subprocess_cleanup;
 mod tail_backoff;
@@ -569,15 +581,6 @@ fn main() {
         }
     };
 
-    // Load saved certificate fingerprints for mDNS pairing detection.
-    let saved_fingerprints: Vec<String> = Database::open(&db_path)
-        .ok()
-        .and_then(|db| db.list_remote_connections().ok())
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|c| c.cert_fingerprint)
-        .collect();
-
     // Initialize plugin registry: seed bundled plugins, then discover.
     let plugin_dir = claudette::path::claudette_home().join("plugins");
     let _ = std::fs::create_dir_all(&plugin_dir);
@@ -669,7 +672,14 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .manage(app_state)
         .manage(remote_manager)
-        .manage(mcp_supervisor);
+        .manage(relay_ui::RelayUiState::default())
+        .manage(relay_people::RelayPeopleState::default())
+        .manage(mcp_supervisor)
+        .manage(claudette::process_watch::ChildProcessWatch::default());
+    #[cfg(feature = "server")]
+    {
+        builder = builder.manage(relay_host::RelayHostState::default());
+    }
 
     // Custom app menu (macOS only): replace the default Quit item (which
     // calls NSApp.terminate() immediately) with one we can intercept to
@@ -767,6 +777,8 @@ fn main() {
         });
     }
 
+    let builder = doc_protocol::register(builder, db_path.clone());
+
     let builder = builder
         .setup(move |app| {
             let boot_state = std::sync::Arc::clone(
@@ -774,11 +786,16 @@ fn main() {
             );
             boot_probation::show_pending_report(app.handle(), &data_dir);
             boot_probation::start_monitor(app.handle().clone(), boot_state, data_dir.clone());
+            commands::chat::child_runs::reconcile_on_start(app.handle());
+            doc_protocol::init_availability(app.handle());
 
             // Start mDNS browser to discover nearby claudette-server instances.
-            if let Err(e) = mdns::start_mdns_browser(app.handle(), saved_fingerprints) {
+            if let Err(e) = mdns::start_mdns_browser(app.handle()) {
                 tracing::warn!(target: "claudette::mdns", error = %e, "failed to start browser");
             }
+            // Relayed sessions: only when the relay is enabled and this
+            // device is enrolled (#1119, D52).
+            relay_ui::spawn_if_enabled(app.handle().clone());
 
             // Discover `claude --help` flags BEFORE the first turn can fire,
             // so user-toggled flags from Settings are honoured even on a
@@ -981,6 +998,7 @@ fn main() {
             // wakeups/routines on boot and dispatches overdue rows through
             // the same chat-send path as user-entered prompts.
             commands::scheduling::start_scheduler(app.handle().clone());
+            commands::factory::supervisor::start(app.handle());
 
             // Build the env-provider fs watcher now that the AppHandle
             // exists. On a change: invalidate the matching cache entry
@@ -1053,6 +1071,11 @@ fn main() {
                     );
                 }
             });
+
+            commands::documents::spawn_startup_sweep(
+                app.state::<state::AppState>().db_path.clone(),
+                std::sync::Arc::clone(&app.state::<state::AppState>().boot_probation),
+            );
 
             // Start the local IPC server the `claudette` CLI talks to.
             // Spawned async on the Tauri runtime; the resulting
@@ -1157,6 +1180,8 @@ fn main() {
             commands::workspace::fork_workspace_at_checkpoint,
             commands::workspace::run_workspace_setup,
             commands::workspace::archive_workspace,
+            commands::workspace_sleep::sleep_workspace,
+            commands::workspace_sleep::wake_workspace,
             commands::workspace::restore_workspace,
             commands::workspace::rename_workspace,
             commands::workspace::reorder_workspaces,
@@ -1178,6 +1203,16 @@ fn main() {
             // Slash commands
             commands::slash_commands::list_slash_commands,
             commands::slash_commands::record_slash_command_usage,
+            // Session additional directories (/add-dir, @add-dir)
+            commands::session_dirs::list_session_additional_dirs,
+            commands::session_dirs::add_session_additional_dir,
+            commands::session_dirs::remove_session_additional_dir,
+            commands::session_dirs::clear_session_additional_dirs,
+            // Documents settings
+            commands::documents_settings::documents_settings_get,
+            commands::documents_settings::documents_set_enabled,
+            commands::documents_settings::documents_set_cdn_allowlist,
+            commands::documents_settings::documents_set_claude_artifacts_mode,
             // Pinned prompts
             commands::pinned_prompts::get_pinned_prompts,
             commands::pinned_prompts::list_pinned_prompts_in_scope,
@@ -1229,10 +1264,17 @@ fn main() {
             commands::chat::checkpoint::clear_conversation,
             commands::chat::checkpoint::save_turn_tool_activities,
             commands::chat::checkpoint::update_turn_tool_activity_progress,
+            commands::chat::checkpoint::update_turn_agent_activity,
+            commands::subagent_model::resolve_subagent_model,
             commands::chat::checkpoint::resolve_stale_workflow_activities,
             commands::chat::checkpoint::load_completed_turns,
             commands::chat::session::list_chat_sessions,
             commands::chat::session::get_chat_session,
+            commands::chat::subagents::get_subagent_runs,
+            commands::chat::subagents::get_pending_subagent_controls,
+            commands::chat::child_processes::list_chat_child_processes,
+            commands::chat::child_runs::list_child_runs,
+            commands::chat::child_runs::request_child_run_stop,
             commands::chat::session::create_chat_session,
             commands::chat::session::rename_chat_session,
             commands::chat::session::set_session_cli_invocation,
@@ -1247,6 +1289,9 @@ fn main() {
             commands::metrics::get_dashboard_metrics,
             commands::metrics::get_workspace_metrics_batch,
             commands::metrics::get_analytics_metrics,
+            commands::metrics::get_usage_breakdown,
+            commands::metrics::get_workspace_usage_totals,
+            commands::metrics::get_metric_detail,
             // Diff
             commands::diff::load_diff_files,
             commands::diff::compute_workspace_merge_base,
@@ -1271,9 +1316,63 @@ fn main() {
             // Native agent scheduling
             commands::scheduling::schedule_wakeup,
             commands::scheduling::create_cron_routine,
+            commands::scheduling::update_scheduled_routine,
             commands::scheduling::list_scheduled_routines,
             commands::scheduling::delete_scheduled_routine,
             commands::scheduling::run_scheduled_routine,
+            commands::scheduling::pause_scheduled_routine,
+            commands::scheduling::resume_scheduled_routine,
+            commands::scheduling::list_scheduled_task_runs,
+            commands::factory::list_factories,
+            commands::factory::get_factory,
+            commands::factory::list_factory_tasks,
+            commands::factory::list_factory_runs,
+            commands::factory::list_factory_events,
+            commands::factory::manage::create_factory,
+            commands::factory::manage::get_recipe_for_new_factory,
+            commands::factory::manage::validate_factory_recipe,
+            commands::factory::manage::get_factory_status,
+            commands::factory::manage::get_factory_for_workspace,
+            commands::factory::manage::update_factory_settings,
+            commands::factory::manage::pause_factory,
+            commands::factory::manage::resume_factory,
+            commands::factory::manage::complete_factory,
+            commands::factory::manage::archive_factory,
+            commands::factory::manage::create_factory_task,
+            commands::factory::manage::update_factory_task,
+            commands::factory::manage::reorder_factory_backlog,
+            commands::factory::manage::complete_factory_owner_action,
+            commands::factory::manage::list_factory_events_page,
+            commands::factory::manage::get_factory_usage,
+            commands::factory::manage::link_factory_pr,
+            commands::factory::insights::get_factory_insights,
+            commands::factory::insights::get_factories_overview,
+            commands::factory::insights::get_factory_overview,
+            commands::factory::insights::get_factory_task_story,
+            commands::factory::insights::get_factories_portfolio,
+            commands::factory::insights::request_factory_task_changes,
+            commands::factory::review_loop::get_factory_task_review_rounds,
+            commands::factory::review_loop::answer_factory_review_loop,
+            commands::factory::review_loop::set_factory_task_review_loop,
+            commands::factory::recipes::get_default_factory_recipe,
+            commands::factory::recipes::list_factory_builtin_briefs,
+            commands::factory::recipes::list_factory_recipe_templates,
+            commands::factory::recipes::save_factory_recipe_template,
+            commands::factory::recipes::delete_factory_recipe_template,
+            commands::factory::recipes::preview_factory_prompt,
+            commands::factory::recipes::check_factory_recipe_prompts,
+            commands::factory::stall::factory_run_nudge,
+            commands::factory::stall::factory_run_stop,
+            commands::factory::stall::factory_run_resume,
+            commands::factory::recipes::factory_describe_review_loop,
+            commands::factory::recipes::list_factory_builtin_recipe_templates,
+            commands::factory::start::validate_factory_setup,
+            commands::factory::start::factory_setup_estimate,
+            commands::factory::proposals::get_factory_proposal,
+            commands::factory::proposals::list_factory_proposals,
+            commands::factory::proposals::dismiss_factory_proposal,
+            commands::factory::proposals::clear_factory_proposal_refusal,
+            commands::scheduling::list_scheduled_calendar,
             // PTY
             pty::spawn_pty,
             pty::write_pty,
@@ -1314,6 +1413,7 @@ fn main() {
             commands::agent_backends::refresh_agent_backend_models,
             commands::agent_backends::test_agent_backend,
             commands::agent_backends::launch_codex_login,
+            commands::agent_backends::launch_antigravity_login,
             // Claude flags
             commands::claude_flags::list_claude_flags,
             commands::claude_flags::refresh_claude_flags,
@@ -1372,9 +1472,42 @@ fn main() {
             commands::remote::list_discovered_servers,
             commands::remote::add_remote_connection,
             commands::remote::send_remote_command,
+            commands::remote::list_active_remote_connections,
+            commands::remote::set_remote_auto_connect,
+            // Relay
+            commands::relay::relay_get_status,
+            commands::relay::relay_start,
+            commands::relay::relay_set_enabled,
+            commands::relay::relay_set_url,
+            commands::relay::relay_set_direct_connections,
+            commands::relay::relay_clear_error,
+            commands::relay::relay_sign_in_invite,
+            commands::relay::relay_start_oidc,
+            commands::relay::relay_redeem,
+            commands::relay::relay_confirm_account,
+            commands::relay::relay_cancel_flow,
+            commands::relay::relay_create_ticket,
+            commands::relay::relay_revoke_ticket,
+            commands::relay::relay_approve_request,
+            commands::relay::relay_deny_request,
+            commands::relay::relay_revoke_device,
+            commands::relay::relay_sign_out,
+            commands::relay::relay_remove_here,
+            commands::relay::relay_connect_device,
+            commands::relay_people::relay_list_people,
+            commands::relay_people::relay_person_fingerprint,
+            commands::relay_people::relay_grant_person,
+            commands::relay_people::relay_set_person_role,
+            commands::relay_people::relay_remove_person,
+            commands::relay_people::relay_end_session,
+            commands::relay_people::relay_set_ask_before_join,
+            commands::relay_people::relay_answer_join_request,
+            commands::relay_people::relay_propose_invite_grant,
+            commands::relay_people::relay_confirm_invite_grant,
             // Usage
             commands::usage::get_claude_code_usage,
             commands::usage::get_session_usage,
+            commands::usage::get_account_usage,
             commands::usage::prefetch_codex_rate_limits,
             commands::usage::open_usage_settings,
             commands::usage::open_release_notes,
@@ -1441,12 +1574,34 @@ fn main() {
             // Local server
             commands::remote::start_local_server,
             commands::remote::stop_local_server,
+            commands::remote::reset_local_server_pairing,
             commands::remote::get_local_server_status,
+            commands::share::list_local_server_devices,
+            commands::share::set_local_server_device_role,
+            commands::share::revoke_local_server_device,
+            commands::share::set_local_server_pairing_role,
+            doc_protocol::documents_availability,
+            commands::documents::documents_search,
+            commands::documents::documents_count,
+            commands::documents::documents_facets,
+            commands::documents::documents_get,
+            commands::documents::documents_get_version,
+            commands::documents::documents_versions,
+            commands::documents::documents_diff,
+            commands::documents::documents_restore,
+            commands::documents::documents_set_pinned,
+            commands::documents::documents_set_archived,
+            commands::documents::documents_update_meta,
+            commands::documents::documents_export_file_name,
+            commands::documents::documents_export_html,
+            commands::documents::documents_open_in_browser,
             // Debug (dev builds only — cfg-gated in commands/debug.rs)
             #[cfg(debug_assertions)]
             commands::debug::debug_eval_js,
             #[cfg(debug_assertions)]
             commands::debug::debug_eval_result,
+            #[cfg(debug_assertions)]
+            doc_protocol::debug_put_document,
         ]);
 
     builder
@@ -1577,6 +1732,11 @@ fn shutdown_runtime_handler(_app: &tauri::AppHandle, _event: tauri::RunEvent) {
             let app_state = _app.state::<state::AppState>();
             state::APP_SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::SeqCst);
 
+            // Tell relayed guests the session ended before their
+            // terminals are killed below.
+            #[cfg(feature = "server")]
+            relay_host::stop_on_exit(_app);
+
             // Kill all spawned children (PTY shells + Claude CLI agent
             // subprocesses) before our process dies, otherwise they
             // re-parent to launchd / the Windows desktop and survive —
@@ -1590,9 +1750,8 @@ fn shutdown_runtime_handler(_app: &tauri::AppHandle, _event: tauri::RunEvent) {
 
             // try_write avoids blocking if another thread holds the lock
             // during shutdown — in that case Drop will still fire.
-            // Dropping `srv` triggers LocalServerState::drop which
-            // calls kill_process_sync(pid). Taking it out of the
-            // Option ensures cleanup runs exactly once.
+            // Dropping `srv` triggers LocalServerState::drop, which stops
+            // the in-process share server and its mDNS advertisement.
             if let Ok(mut guard) = app_state.local_server.try_write()
                 && let Some(srv) = guard.take()
             {

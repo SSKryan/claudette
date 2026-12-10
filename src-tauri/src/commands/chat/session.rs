@@ -173,6 +173,7 @@ pub async fn archive_chat_session(
     // delete paths, not archive.
     let pid_to_stop = {
         let mut agents = state.agents.write().await;
+        crate::commands::chat::send::turn_usage::forget([&session_id]);
         agents
             .remove(&session_id)
             .and_then(|mut agent| agent.active_pid.take())
@@ -248,6 +249,7 @@ mod tests {
             created_at: String::new(),
             sort_order: 0,
             input_values: None,
+            sleeping: false,
         }
     }
 
@@ -295,6 +297,7 @@ mod tests {
             session_fast_mode: false,
             session_disable_1m_context: false,
             session_backend_hash: String::new(),
+            session_additional_dirs: Vec::new(),
             pending_permissions: Default::default(),
             running_background_tasks: background_tasks
                 .iter()
